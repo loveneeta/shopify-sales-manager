@@ -11,3 +11,5 @@ services:
         value: production
       - key: PORT
         value: 10000
+      - key: DATABASE_URL
+        value: postgresql://neondb_owner:npg_eKbOqV6NPDu8@ep-ancient-moon-bibvtp3a-pooler.c-5.ap-southeast-1.aws.neon.tech/neondb?sslmode=require
