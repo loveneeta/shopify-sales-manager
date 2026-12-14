@@ -3,6 +3,7 @@ import { Sidebar, ViewType } from './components/Sidebar';
 import { Header } from './components/Header';
 import { DateRange } from './components/DateRangePicker';
 import { DashboardView } from './views/DashboardView';
+import { PageSkeleton } from './components/Skeletons';
 import { api } from './services/api';
 
 const AnalyticsView = lazy(() => import('./views/AnalyticsView').then(m => ({ default: m.AnalyticsView })));
@@ -116,14 +117,7 @@ export function App() {
             />
           )}
 
-          <Suspense
-            fallback={
-              <div className="p-8 flex flex-col items-center justify-center min-h-[300px]">
-                <div className="w-7 h-7 border-3 border-emerald-700 border-t-transparent rounded-full animate-spin mb-2" />
-                <p className="text-xs text-slate-500 font-medium">Loading view...</p>
-              </div>
-            }
-          >
+          <Suspense fallback={<PageSkeleton />}>
             {currentView === 'reports_updates' && <ReportsUpdatesView />}
             {currentView === 'analytics' && <AnalyticsView dateRange={dateRange} />}
             {currentView === 'orders' && <OrdersView dateRange={dateRange} />}

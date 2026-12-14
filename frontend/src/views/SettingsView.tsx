@@ -13,6 +13,7 @@ import {
   RotateCcw
 } from 'lucide-react';
 import { api } from '../services/api';
+import { SettingsSkeleton } from '../components/Skeletons';
 import { ShopifyConfig, SyncLog } from '../types';
 
 export const SettingsView: React.FC = () => {
@@ -151,6 +152,10 @@ export const SettingsView: React.FC = () => {
         .catch(err => alert(err.message));
     }
   };
+
+  if (loading) {
+    return <SettingsSkeleton />;
+  }
 
   return (
     <div className="space-y-6 max-w-4xl">

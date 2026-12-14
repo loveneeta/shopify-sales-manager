@@ -17,6 +17,7 @@ import {
 import { api } from '../services/api';
 import { Order } from '../types';
 import { DateRange } from '../components/DateRangePicker';
+import { TableRowsSkeleton } from '../components/Skeletons';
 
 interface OrdersViewProps {
   dateRange: DateRange;
@@ -297,12 +298,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ dateRange }) => {
             </thead>
             <tbody className="divide-y divide-slate-100 text-slate-700">
               {loading ? (
-                <tr>
-                  <td colSpan={10} className="py-12 text-center text-slate-400">
-                    <div className="w-6 h-6 border-2 border-emerald-700 border-t-transparent rounded-full animate-spin mx-auto mb-2" />
-                    Loading orders...
-                  </td>
-                </tr>
+                <TableRowsSkeleton cols={10} rows={8} />
               ) : orders.length === 0 ? (
                 <tr>
                   <td colSpan={10} className="py-12 text-center text-slate-400">

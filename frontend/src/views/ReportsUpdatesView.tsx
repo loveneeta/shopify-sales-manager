@@ -18,6 +18,7 @@ import {
   ExternalLink
 } from 'lucide-react';
 import { api } from '../services/api';
+import { ReportsBreakdownSkeleton, PageSkeleton } from '../components/Skeletons';
 import {
   ReportDataResult,
   ReportCustomization,
@@ -472,6 +473,7 @@ export const ReportsUpdatesView: React.FC = () => {
             </div>
 
             {/* Daily Breakdown Cards */}
+            {loading && !reportResult && <ReportsBreakdownSkeleton />}
             {reportResult && (
               <div className="space-y-4">
                 <div className="flex items-center justify-between">
@@ -701,6 +703,7 @@ export const ReportsUpdatesView: React.FC = () => {
             </div>
           </div>
 
+          {monthlyLoading && !monthlyData && <PageSkeleton />}
           {monthlyData && (
             <div className="space-y-6">
               {/* Month KPI Summary Cards */}

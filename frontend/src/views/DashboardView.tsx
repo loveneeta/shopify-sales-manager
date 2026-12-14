@@ -29,6 +29,7 @@ import {
 import { api } from '../services/api';
 import { KPISummary, DailyTrendItem, PaymentBreakdownItem, FulfillmentBreakdownItem, MonthlyComparisonItem, Order, ProductAnalyticsItem } from '../types';
 import { DateRange } from '../components/DateRangePicker';
+import { DashboardSkeleton } from '../components/Skeletons';
 
 interface DashboardViewProps {
   dateRange: DateRange;
@@ -112,12 +113,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   };
 
   if (loading) {
-    return (
-      <div className="p-8 flex flex-col items-center justify-center min-h-[400px]">
-        <div className="w-8 h-8 border-3 border-emerald-700 border-t-transparent rounded-full animate-spin mb-3" />
-        <p className="text-xs text-slate-500 font-medium">Reconciling order metrics & analytics...</p>
-      </div>
-    );
+    return <DashboardSkeleton />;
   }
 
   const k = kpiData?.kpis;

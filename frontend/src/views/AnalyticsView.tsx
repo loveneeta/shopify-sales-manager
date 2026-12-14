@@ -17,6 +17,7 @@ import {
 import { api } from '../services/api';
 import { DailyTrendItem, PaymentBreakdownItem, FulfillmentBreakdownItem, MonthlyComparisonItem, ProductAnalyticsItem } from '../types';
 import { DateRange } from '../components/DateRangePicker';
+import { AnalyticsSkeleton } from '../components/Skeletons';
 
 interface AnalyticsViewProps {
   dateRange: DateRange;
@@ -63,12 +64,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ dateRange }) => {
   const formatCurrency = (v: number) => `₹${Number(v).toLocaleString('en-IN')}`;
 
   if (loading) {
-    return (
-      <div className="p-8 flex flex-col items-center justify-center min-h-[400px]">
-        <div className="w-8 h-8 border-3 border-emerald-700 border-t-transparent rounded-full animate-spin mb-3" />
-        <p className="text-xs text-slate-500 font-medium">Generating sales analytics charts...</p>
-      </div>
-    );
+    return <AnalyticsSkeleton />;
   }
 
   return (

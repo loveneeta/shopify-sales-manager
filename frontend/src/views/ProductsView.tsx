@@ -3,6 +3,7 @@ import { Search, Package, TrendingUp, Edit3, Check, X } from 'lucide-react';
 import { api } from '../services/api';
 import { ProductAnalyticsItem, ProductCatalogItem } from '../types';
 import { DateRange } from '../components/DateRangePicker';
+import { TableRowsSkeleton } from '../components/Skeletons';
 
 interface ProductsViewProps {
   dateRange: DateRange;
@@ -84,12 +85,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({ dateRange }) => {
             </thead>
             <tbody className="divide-y divide-slate-100 text-slate-700">
               {loading ? (
-                <tr>
-                  <td colSpan={8} className="py-12 text-center text-slate-400">
-                    <div className="w-6 h-6 border-2 border-emerald-700 border-t-transparent rounded-full animate-spin mx-auto mb-2" />
-                    Calculating product performance...
-                  </td>
-                </tr>
+                <TableRowsSkeleton cols={8} rows={8} />
               ) : products.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="py-12 text-center text-slate-400">

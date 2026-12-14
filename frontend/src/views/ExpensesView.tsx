@@ -12,6 +12,7 @@ import {
 import { api } from '../services/api';
 import { ExpenseItem, ProfitSummary } from '../types';
 import { DateRange } from '../components/DateRangePicker';
+import { ExpensesSkeleton, TableRowsSkeleton } from '../components/Skeletons';
 
 interface ExpensesViewProps {
   dateRange: DateRange;
@@ -83,6 +84,10 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({ dateRange }) => {
   };
 
   const p = profitSummary;
+
+  if (loading && !p) {
+    return <ExpensesSkeleton />;
+  }
 
   return (
     <div className="space-y-6">
@@ -207,7 +212,9 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({ dateRange }) => {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-slate-700">
-              {expenses.length === 0 ? (
+              {loading ? (
+                <TableRowsSkeleton cols={6} rows={5} />
+              ) : expenses.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="py-8 text-center text-slate-400">
                     No expenses recorded yet.
