@@ -16,29 +16,72 @@ import {
 
 const BASE_URL = import.meta.env.VITE_API_URL ? `${import.meta.env.VITE_API_URL}/api` : '/api';
 
+// In-memory GET response cache (makes tab switching instant and avoids duplicate in-flight requests)
+const CACHE_TTL_MS = 60_000;
+const responseCache = new Map<string, { data: unknown; ts: number }>();
+const inFlightRequests = new Map<string, Promise<unknown>>();
+
+export function invalidateApiCache() {
+  responseCache.clear();
+}
+
 async function fetchJson<T>(url: string, options?: RequestInit): Promise<T> {
-  const res = await fetch(`${BASE_URL}${url}`, {
-    ...options,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(options?.headers || {})
-    }
-  });
+  const method = (options?.method || 'GET').toUpperCase();
+  const isGet = method === 'GET';
 
-  const contentType = res.headers.get('content-type') || '';
-  if (!contentType.includes('application/json')) {
-    const text = await res.text();
-    if (text.includes('<!DOCTYPE') || text.includes('<html')) {
-      throw new Error('Backend server is not connected. Please add VITE_API_URL in your Vercel Project Settings > Environment Variables.');
+  if (isGet) {
+    const cached = responseCache.get(url);
+    if (cached && Date.now() - cached.ts < CACHE_TTL_MS) {
+      return cached.data as T;
     }
-    throw new Error(`API returned unexpected response (${res.status}): ${text.slice(0, 100)}`);
+    const existing = inFlightRequests.get(url);
+    if (existing) {
+      return existing as Promise<T>;
+    }
+  } else {
+    // Clear cached GET responses on any mutation
+    responseCache.clear();
   }
 
-  const data = await res.json();
-  if (!res.ok || data.success === false) {
-    throw new Error(data.error || `Request failed with HTTP ${res.status}`);
+  const reqPromise = (async () => {
+    const res = await fetch(`${BASE_URL}${url}`, {
+      ...options,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(options?.headers || {})
+      }
+    });
+
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      const text = await res.text();
+      if (text.includes('<!DOCTYPE') || text.includes('<html')) {
+        throw new Error('Backend server is not connected. Please add VITE_API_URL in your Vercel Project Settings > Environment Variables.');
+      }
+      throw new Error(`API returned unexpected response (${res.status}): ${text.slice(0, 100)}`);
+    }
+
+    const data = await res.json();
+    if (!res.ok || data.success === false) {
+      throw new Error(data.error || `Request failed with HTTP ${res.status}`);
+    }
+
+    if (isGet) {
+      responseCache.set(url, { data, ts: Date.now() });
+    }
+    return data as T;
+  })();
+
+  if (isGet) {
+    inFlightRequests.set(url, reqPromise);
+    try {
+      return await reqPromise;
+    } finally {
+      inFlightRequests.delete(url);
+    }
   }
-  return data;
+
+  return reqPromise;
 }
 
 export const api = {

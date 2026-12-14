@@ -26,46 +26,53 @@ export function getPreviousPeriod(startDate, endDate) {
  * Calculate KPI summary for a date range
  */
 export async function getKPISummary(startDate, endDate) {
-  const currentSql = `
-    SELECT
-      COUNT(*)::int as "totalOrders",
-      COALESCE(SUM(total_price), 0.0)::float as "totalSales",
-      COALESCE(SUM(total_discounts), 0.0)::float as "totalDiscounts",
-      COUNT(CASE WHEN financial_status = 'PAID' THEN 1 END)::int as "paidOrders",
-      COALESCE(SUM(CASE WHEN financial_status = 'PAID' THEN total_price ELSE 0 END), 0.0)::float as "paidSales",
-      COUNT(CASE WHEN financial_status = 'COD' THEN 1 END)::int as "codOrders",
-      COALESCE(SUM(CASE WHEN financial_status = 'COD' THEN total_price ELSE 0 END), 0.0)::float as "codSales",
-      COUNT(CASE WHEN financial_status = 'PENDING' OR fulfillment_status = 'Pending' THEN 1 END)::int as "pendingOrders",
-      COUNT(CASE WHEN financial_status = 'REFUNDED' OR fulfillment_status = 'Cancelled' THEN 1 END)::int as "refundedOrders",
-      COALESCE(SUM(CASE WHEN financial_status = 'REFUNDED' THEN total_price ELSE 0 END), 0.0)::float as "refundedAmount"
-    FROM orders
-    WHERE order_date >= ? AND order_date <= ?
-  `;
-
-  const currentUnitsSql = `
-    SELECT COALESCE(SUM(oi.quantity), 0)::int as "totalUnits"
-    FROM order_items oi
-    JOIN orders o ON oi.order_id = o.id
-    WHERE o.order_date >= ? AND o.order_date <= ?
-  `;
-
   const { prevStartDate, prevEndDate } = getPreviousPeriod(startDate, endDate);
 
-  const [current, currentUnits, prev, prevUnits] = await Promise.all([
-    db.get(currentSql, startDate, endDate),
-    db.get(currentUnitsSql, startDate, endDate),
-    db.get(currentSql, prevStartDate, prevEndDate),
-    db.get(currentUnitsSql, prevStartDate, prevEndDate)
+  const ordersSql = `
+    SELECT
+      COUNT(CASE WHEN order_date >= $1 AND order_date <= $2 THEN 1 END)::int as "totalOrders",
+      COALESCE(SUM(CASE WHEN order_date >= $1 AND order_date <= $2 THEN total_price ELSE 0 END), 0.0)::float as "totalSales",
+      COALESCE(SUM(CASE WHEN order_date >= $1 AND order_date <= $2 THEN total_discounts ELSE 0 END), 0.0)::float as "totalDiscounts",
+      COUNT(CASE WHEN order_date >= $1 AND order_date <= $2 AND financial_status = 'PAID' THEN 1 END)::int as "paidOrders",
+      COALESCE(SUM(CASE WHEN order_date >= $1 AND order_date <= $2 AND financial_status = 'PAID' THEN total_price ELSE 0 END), 0.0)::float as "paidSales",
+      COUNT(CASE WHEN order_date >= $1 AND order_date <= $2 AND financial_status = 'COD' THEN 1 END)::int as "codOrders",
+      COALESCE(SUM(CASE WHEN order_date >= $1 AND order_date <= $2 AND financial_status = 'COD' THEN total_price ELSE 0 END), 0.0)::float as "codSales",
+      COUNT(CASE WHEN order_date >= $1 AND order_date <= $2 AND (financial_status = 'PENDING' OR fulfillment_status = 'Pending') THEN 1 END)::int as "pendingOrders",
+      COUNT(CASE WHEN order_date >= $1 AND order_date <= $2 AND (financial_status = 'REFUNDED' OR fulfillment_status = 'Cancelled') THEN 1 END)::int as "refundedOrders",
+      COALESCE(SUM(CASE WHEN order_date >= $1 AND order_date <= $2 AND financial_status = 'REFUNDED' THEN total_price ELSE 0 END), 0.0)::float as "refundedAmount",
+
+      COUNT(CASE WHEN order_date >= $3 AND order_date <= $4 THEN 1 END)::int as "prevOrders",
+      COALESCE(SUM(CASE WHEN order_date >= $3 AND order_date <= $4 THEN total_price ELSE 0 END), 0.0)::float as "prevSales",
+      COUNT(CASE WHEN order_date >= $3 AND order_date <= $4 AND financial_status = 'PAID' THEN 1 END)::int as "prevPaidOrders",
+      COUNT(CASE WHEN order_date >= $3 AND order_date <= $4 AND financial_status = 'COD' THEN 1 END)::int as "prevCodOrders",
+      COUNT(CASE WHEN order_date >= $3 AND order_date <= $4 AND (financial_status = 'PENDING' OR fulfillment_status = 'Pending') THEN 1 END)::int as "prevPendingOrders",
+      COUNT(CASE WHEN order_date >= $3 AND order_date <= $4 AND (financial_status = 'REFUNDED' OR fulfillment_status = 'Cancelled') THEN 1 END)::int as "prevRefundedOrders"
+    FROM orders
+    WHERE (order_date >= $1 AND order_date <= $2) OR (order_date >= $3 AND order_date <= $4)
+  `;
+
+  const unitsSql = `
+    SELECT
+      COALESCE(SUM(CASE WHEN o.order_date >= $1 AND o.order_date <= $2 THEN oi.quantity ELSE 0 END), 0)::int as "totalUnits",
+      COALESCE(SUM(CASE WHEN o.order_date >= $3 AND o.order_date <= $4 THEN oi.quantity ELSE 0 END), 0)::int as "prevUnits"
+    FROM order_items oi
+    JOIN orders o ON oi.order_id = o.id
+    WHERE (o.order_date >= $1 AND o.order_date <= $2) OR (o.order_date >= $3 AND o.order_date <= $4)
+  `;
+
+  const [row, unitRow] = await Promise.all([
+    db.get(ordersSql, startDate, endDate, prevStartDate, prevEndDate),
+    db.get(unitsSql, startDate, endDate, prevStartDate, prevEndDate)
   ]);
 
-  const totalOrders = current?.totalOrders || 0;
-  const totalSales = current?.totalSales || 0.0;
-  const totalUnits = currentUnits?.totalUnits || 0;
+  const totalOrders = row?.totalOrders || 0;
+  const totalSales = row?.totalSales || 0.0;
+  const totalUnits = unitRow?.totalUnits || 0;
   const aov = totalOrders > 0 ? (totalSales / totalOrders) : 0.0;
 
-  const prevOrders = prev?.totalOrders || 0;
-  const prevSales = prev?.totalSales || 0.0;
-  const prevUnitsTotal = prevUnits?.totalUnits || 0;
+  const prevOrders = row?.prevOrders || 0;
+  const prevSales = row?.prevSales || 0.0;
+  const prevUnitsTotal = unitRow?.prevUnits || 0;
   const prevAov = prevOrders > 0 ? (prevSales / prevOrders) : 0.0;
 
   function calcGrowth(curr, previous) {
@@ -83,10 +90,10 @@ export async function getKPISummary(startDate, endDate) {
       totalOrders: { value: totalOrders, previous: prevOrders, growth: calcGrowth(totalOrders, prevOrders) },
       totalUnits: { value: totalUnits, previous: prevUnitsTotal, growth: calcGrowth(totalUnits, prevUnitsTotal) },
       aov: { value: aov, previous: prevAov, growth: calcGrowth(aov, prevAov) },
-      paidOrders: { value: current?.paidOrders || 0, sales: current?.paidSales || 0.0, previous: prev?.paidOrders || 0 },
-      codOrders: { value: current?.codOrders || 0, sales: current?.codSales || 0.0, previous: prev?.codOrders || 0 },
-      pendingPayments: { value: current?.pendingOrders || 0, previous: prev?.pendingOrders || 0 },
-      refundedOrders: { value: current?.refundedOrders || 0, amount: current?.refundedAmount || 0.0, previous: prev?.refundedOrders || 0 }
+      paidOrders: { value: row?.paidOrders || 0, sales: row?.paidSales || 0.0, previous: row?.prevPaidOrders || 0 },
+      codOrders: { value: row?.codOrders || 0, sales: row?.codSales || 0.0, previous: row?.prevCodOrders || 0 },
+      pendingPayments: { value: row?.pendingOrders || 0, previous: row?.prevPendingOrders || 0 },
+      refundedOrders: { value: row?.refundedOrders || 0, amount: row?.refundedAmount || 0.0, previous: row?.prevRefundedOrders || 0 }
     }
   };
 }

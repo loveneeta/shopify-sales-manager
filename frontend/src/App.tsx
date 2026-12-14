@@ -1,16 +1,17 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, Suspense, lazy } from 'react';
 import { Sidebar, ViewType } from './components/Sidebar';
 import { Header } from './components/Header';
 import { DateRange } from './components/DateRangePicker';
 import { DashboardView } from './views/DashboardView';
-import { AnalyticsView } from './views/AnalyticsView';
-import { OrdersView } from './views/OrdersView';
-import { ImportView } from './views/ImportView';
-import { ProductsView } from './views/ProductsView';
-import { ExpensesView } from './views/ExpensesView';
-import { ReportsUpdatesView } from './views/ReportsUpdatesView';
-import { SettingsView } from './views/SettingsView';
 import { api } from './services/api';
+
+const AnalyticsView = lazy(() => import('./views/AnalyticsView').then(m => ({ default: m.AnalyticsView })));
+const OrdersView = lazy(() => import('./views/OrdersView').then(m => ({ default: m.OrdersView })));
+const ImportView = lazy(() => import('./views/ImportView').then(m => ({ default: m.ImportView })));
+const ProductsView = lazy(() => import('./views/ProductsView').then(m => ({ default: m.ProductsView })));
+const ExpensesView = lazy(() => import('./views/ExpensesView').then(m => ({ default: m.ExpensesView })));
+const ReportsUpdatesView = lazy(() => import('./views/ReportsUpdatesView').then(m => ({ default: m.ReportsUpdatesView })));
+const SettingsView = lazy(() => import('./views/SettingsView').then(m => ({ default: m.SettingsView })));
 
 export function App() {
   const [currentView, setCurrentView] = useState<ViewType>('dashboard');
@@ -115,33 +116,22 @@ export function App() {
             />
           )}
 
-          {currentView === 'reports_updates' && (
-            <ReportsUpdatesView />
-          )}
-
-          {currentView === 'analytics' && (
-            <AnalyticsView dateRange={dateRange} />
-          )}
-
-          {currentView === 'orders' && (
-            <OrdersView dateRange={dateRange} />
-          )}
-
-          {currentView === 'import' && (
-            <ImportView />
-          )}
-
-          {currentView === 'products' && (
-            <ProductsView dateRange={dateRange} />
-          )}
-
-          {currentView === 'expenses' && (
-            <ExpensesView dateRange={dateRange} />
-          )}
-
-          {currentView === 'settings' && (
-            <SettingsView />
-          )}
+          <Suspense
+            fallback={
+              <div className="p-8 flex flex-col items-center justify-center min-h-[300px]">
+                <div className="w-7 h-7 border-3 border-emerald-700 border-t-transparent rounded-full animate-spin mb-2" />
+                <p className="text-xs text-slate-500 font-medium">Loading view...</p>
+              </div>
+            }
+          >
+            {currentView === 'reports_updates' && <ReportsUpdatesView />}
+            {currentView === 'analytics' && <AnalyticsView dateRange={dateRange} />}
+            {currentView === 'orders' && <OrdersView dateRange={dateRange} />}
+            {currentView === 'import' && <ImportView />}
+            {currentView === 'products' && <ProductsView dateRange={dateRange} />}
+            {currentView === 'expenses' && <ExpensesView dateRange={dateRange} />}
+            {currentView === 'settings' && <SettingsView />}
+          </Suspense>
         </main>
       </div>
     </div>
