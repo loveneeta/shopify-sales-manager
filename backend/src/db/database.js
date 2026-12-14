@@ -225,20 +225,17 @@ export async function ensureSchema() {
 function makeQueryInterface(executor) {
   return {
     async all(sql, ...params) {
-      await ensureSchema();
       const pgSql = toPgParams(sql);
       const res = await executor.query(pgSql, params);
       return Array.isArray(res) ? res : res.rows;
     },
     async get(sql, ...params) {
-      await ensureSchema();
       const pgSql = toPgParams(sql);
       const res = await executor.query(pgSql, params);
       const rows = Array.isArray(res) ? res : res.rows;
       return rows[0] || null;
     },
     async run(sql, ...params) {
-      await ensureSchema();
       const pgSql = toPgParams(sql);
       const res = await executor.query(pgSql, params);
       const rows = Array.isArray(res) ? res : res.rows;
@@ -261,12 +258,10 @@ const httpInterface = makeQueryInterface({
 const db = {
   ...httpInterface,
   async exec(sql) {
-    await ensureSchema();
     assertConfigured();
     return sqlClient.query(sql);
   },
   async transaction(fn) {
-    await ensureSchema();
     assertConfigured();
     const client = await pool.connect();
     const tx = makeQueryInterface(client);

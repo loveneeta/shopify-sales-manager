@@ -136,7 +136,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <Layers className="w-3.5 h-3.5 text-slate-400" />
             <span>v1.0.0 Stable</span>
           </div>
-          <span className="text-[10px] bg-slate-200/60 px-1.5 py-0.5 rounded text-slate-600 font-mono">SQLite WAL</span>
+          <span className="text-[10px] bg-slate-200/60 px-1.5 py-0.5 rounded text-slate-600 font-mono">Neon Postgres</span>
         </div>
       </aside>
     </>

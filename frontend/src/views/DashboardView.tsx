@@ -58,18 +58,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     let isMounted = true;
     setLoading(true);
 
-    Promise.all([
-      api.getKPIs(dateRange.startDate, dateRange.endDate),
-      api.getCharts(dateRange.startDate, dateRange.endDate),
-      api.getRecentOrders(),
-      api.getProductAnalytics(dateRange.startDate, dateRange.endDate, '', 5)
-    ])
-      .then(([kpis, charts, recent, prods]) => {
+    api.getDashboardSummary(dateRange.startDate, dateRange.endDate)
+      .then(data => {
         if (!isMounted) return;
-        setKpiData(kpis);
-        setChartData(charts);
-        setRecentOrders(recent.orders);
-        setTopProducts(prods.products);
+        setKpiData(data);
+        setChartData(data.charts);
+        setRecentOrders(data.recentOrders);
+        setTopProducts(data.topProducts);
       })
       .catch(err => {
         console.error('Failed to load dashboard data:', err);

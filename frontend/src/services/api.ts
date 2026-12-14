@@ -43,6 +43,23 @@ async function fetchJson<T>(url: string, options?: RequestInit): Promise<T> {
 
 export const api = {
   // Dashboard
+  getDashboardSummary: (startDate?: string, endDate?: string) => {
+    const q = new URLSearchParams();
+    if (startDate) q.append('startDate', startDate);
+    if (endDate) q.append('endDate', endDate);
+    return fetchJson<KPISummary & {
+      success: boolean;
+      charts: {
+        dailySales: DailyTrendItem[];
+        paymentBreakdown: PaymentBreakdownItem[];
+        fulfillmentBreakdown: FulfillmentBreakdownItem[];
+        monthlyComparison: MonthlyComparisonItem[];
+      };
+      recentOrders: Order[];
+      topProducts: ProductAnalyticsItem[];
+    }>(`/dashboard/summary?${q.toString()}`);
+  },
+
   getKPIs: (startDate?: string, endDate?: string) => {
     const q = new URLSearchParams();
     if (startDate) q.append('startDate', startDate);
