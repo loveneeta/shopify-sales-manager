@@ -30,9 +30,42 @@ export const ImportView: React.FC = () => {
 
   const [importHistory, setImportHistory] = useState<any[]>([]);
 
+  // Google Sheet live sync state
+  const [sheetUrl, setSheetUrl] = useState('https://docs.google.com/spreadsheets/d/1VuZ7VW13s-Q2NZomf56C8zZXU-A9Qlm_GuC_-gbM3zM/edit?usp=sharing');
+  const [sheetLastSynced, setSheetLastSynced] = useState<string | null>(null);
+  const [sheetSyncStrategy, setSheetSyncStrategy] = useState<'update' | 'skip'>('update');
+  const [isSyncingSheet, setIsSyncingSheet] = useState(false);
+
   useEffect(() => {
     loadHistory();
+    api.getGoogleSheetConfig()
+      .then(res => {
+        if (res.sheetUrl) setSheetUrl(res.sheetUrl);
+        if (res.lastSyncedAt) setSheetLastSynced(res.lastSyncedAt);
+      })
+      .catch(err => console.warn('Google sheet config warning:', err));
   }, []);
+
+  const handleSyncGoogleSheet = () => {
+    if (!sheetUrl.trim()) {
+      alert('Please enter your Google Sheet URL.');
+      return;
+    }
+    setIsSyncingSheet(true);
+    setImportResult(null);
+    api.syncGoogleSheet(sheetUrl.trim(), sheetSyncStrategy)
+      .then(res => {
+        setImportResult(res);
+        setSheetLastSynced(res.lastSyncedAt);
+        loadHistory();
+      })
+      .catch(err => {
+        alert(`Google Sheet sync failed: ${err.message}`);
+      })
+      .finally(() => {
+        setIsSyncingSheet(false);
+      });
+  };
 
   const loadHistory = () => {
     api.getImportHistory().then(res => setImportHistory(res.history));
@@ -94,6 +127,61 @@ export const ImportView: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      {/* Live Google Sheet Sync Box */}
+      <div className="bg-white p-5 rounded-xl border border-emerald-200/80 shadow-2xs space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start space-x-3">
+            <div className="w-10 h-10 bg-emerald-50 text-emerald-800 rounded-lg flex items-center justify-center shrink-0">
+              <FileSpreadsheet className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="text-sm font-bold text-slate-900">Live Google Sheet Sync (No Manual Upload Needed)</h2>
+              <p className="text-xs text-slate-500">
+                Directly pull latest orders & expenses from your connected Google Sheet
+                {sheetLastSynced && (
+                  <span className="ml-2 text-emerald-700 font-semibold">
+                    • Last synced: {new Date(sheetLastSynced).toLocaleString()}
+                  </span>
+                )}
+              </p>
+            </div>
+          </div>
+
+          <button
+            onClick={handleSyncGoogleSheet}
+            disabled={isSyncingSheet}
+            className="inline-flex items-center justify-center px-4 py-2 rounded-lg text-xs font-bold bg-emerald-800 hover:bg-emerald-900 text-white shadow-xs transition disabled:opacity-60 cursor-pointer shrink-0"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 mr-1.5 ${isSyncingSheet ? 'animate-spin' : ''}`} />
+            <span>{isSyncingSheet ? 'Syncing Sheet...' : 'Sync from Google Sheet Now'}</span>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-3 pt-2 border-t border-slate-100">
+          <div className="md:col-span-3">
+            <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Google Sheet URL</label>
+            <input
+              type="url"
+              value={sheetUrl}
+              onChange={e => setSheetUrl(e.target.value)}
+              placeholder="https://docs.google.com/spreadsheets/d/..."
+              className="w-full text-xs px-3 py-2 rounded-lg border border-slate-200 bg-slate-50/60 focus:outline-emerald-600 font-mono text-slate-700"
+            />
+          </div>
+          <div>
+            <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Sync Mode</label>
+            <select
+              value={sheetSyncStrategy}
+              onChange={e => setSheetSyncStrategy(e.target.value as 'update' | 'skip')}
+              className="w-full text-xs px-3 py-2 rounded-lg border border-slate-200 bg-white focus:outline-emerald-600 font-medium text-slate-700"
+            >
+              <option value="update">Update existing & add new</option>
+              <option value="skip">Add new orders only (Skip existing)</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
       {/* File Upload Box */}
       <div className="bg-white p-6 rounded-xl border border-slate-200/80 shadow-2xs">
         <div className="max-w-2xl mx-auto text-center">

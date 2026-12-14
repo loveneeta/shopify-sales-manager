@@ -4,7 +4,7 @@ import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import db from '../db/database.js';
-import { previewFile, executeImport } from '../services/excelImport.js';
+import { previewFile, executeImport, syncFromGoogleSheet } from '../services/excelImport.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -84,6 +84,43 @@ router.post('/execute', async (req, res) => {
     res.json(result);
   } catch (err) {
     console.error('[Import Execute] Error:', err);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+const DEFAULT_GOOGLE_SHEET_URL = 'https://docs.google.com/spreadsheets/d/1VuZ7VW13s-Q2NZomf56C8zZXU-A9Qlm_GuC_-gbM3zM/edit?usp=sharing';
+
+/**
+ * GET /api/import/google-sheet-config
+ */
+router.get('/google-sheet-config', async (req, res) => {
+  try {
+    const [urlRow, syncRow] = await Promise.all([
+      db.get(`SELECT value FROM application_settings WHERE key = 'google_sheet_url'`),
+      db.get(`SELECT value FROM application_settings WHERE key = 'google_sheet_last_synced'`)
+    ]);
+
+    res.json({
+      success: true,
+      sheetUrl: urlRow?.value || DEFAULT_GOOGLE_SHEET_URL,
+      lastSyncedAt: syncRow?.value || null
+    });
+  } catch (err) {
+    console.error('[Google Sheet Config] Error:', err);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+/**
+ * POST /api/import/google-sheet-sync
+ */
+router.post('/google-sheet-sync', async (req, res) => {
+  try {
+    const { sheetUrl = DEFAULT_GOOGLE_SHEET_URL, duplicateStrategy = 'update' } = req.body || {};
+    const result = await syncFromGoogleSheet(sheetUrl, duplicateStrategy);
+    res.json(result);
+  } catch (err) {
+    console.error('[Google Sheet Sync] Error:', err);
     res.status(500).json({ success: false, error: err.message });
   }
 });

@@ -248,10 +248,15 @@ export function previewFile(filePath) {
 }
 
 /**
- * Execute import of Excel or CSV file
+ * Execute import of Excel or CSV file (from filePath string or { buffer, filename, fileType })
  */
-export async function executeImport(filePath, mappingOverride = {}, duplicateStrategy = 'skip') {
-  const wb = xlsx.readFile(filePath, { cellDates: true });
+export async function executeImport(fileInput, mappingOverride = {}, duplicateStrategy = 'skip') {
+  const isBufferInput = fileInput && typeof fileInput === 'object' && Buffer.isBuffer(fileInput.buffer);
+  const wb = isBufferInput
+    ? xlsx.read(fileInput.buffer, { type: 'buffer', cellDates: true })
+    : xlsx.readFile(fileInput, { cellDates: true });
+  const sourceFilename = isBufferInput ? (fileInput.filename || 'Google_Sheet.xlsx') : fileInput.split(/[/\\]/).pop();
+  const sourceFileType = isBufferInput ? (fileInput.fileType || 'XLSX') : (fileInput.endsWith('.csv') ? 'CSV' : 'XLSX');
   const sheetName = wb.SheetNames.includes('Sheet1') ? 'Sheet1' : wb.SheetNames[0];
   const ws = wb.Sheets[sheetName];
   
@@ -327,6 +332,24 @@ export async function executeImport(filePath, mappingOverride = {}, duplicateStr
 
   try {
     await db.transaction(async (tx) => {
+      // Preload existing orders, customers, and products to avoid N+1 round-trips
+      const [existingOrdersRows, existingCustRows, existingProdRows] = await Promise.all([
+        tx.all('SELECT id, order_number, source, is_manual, manual_override FROM orders'),
+        tx.all('SELECT id, phone, email, full_name FROM customers'),
+        tx.all('SELECT id, title FROM products')
+      ]);
+
+      const orderMap = new Map(existingOrdersRows.map(o => [String(o.order_number), o]));
+      const custByPhone = new Map();
+      const custByEmail = new Map();
+      const custByName = new Map();
+      for (const c of existingCustRows) {
+        if (c.phone) custByPhone.set(c.phone, c.id);
+        if (c.email) custByEmail.set(c.email, c.id);
+        if (c.full_name) custByName.set(c.full_name, c.id);
+      }
+      const productTitles = new Set(existingProdRows.map(p => p.title));
+
       for (let r = headerRowIndex + 1; r < rawRows.length; r++) {
         const row = rawRows[r];
         if (!row || row.every(c => c === null || c === undefined || c === '')) continue;
@@ -344,7 +367,7 @@ export async function executeImport(filePath, mappingOverride = {}, duplicateStr
         const orderNumber = String(rawOrderNo).replace(/^[#\s]+/, '').trim();
         const orderName = `#${orderNumber}`;
 
-        const existing = await tx.get(findOrderSql, orderNumber);
+        const existing = orderMap.get(orderNumber);
         if (existing) {
           if (duplicateStrategy === 'skip') {
             skippedRows++;
@@ -389,17 +412,22 @@ export async function executeImport(filePath, mappingOverride = {}, duplicateStr
 
         const trackingNumber = rowMap[mapping.tracking] ? String(rowMap[mapping.tracking]).trim() : '';
 
-        let customerId = null;
-        const existingCust = await tx.get(findCustomerSql, contactInfo.phone, contactInfo.email, custName);
-        if (existingCust) {
-          customerId = existingCust.id;
-        } else {
+        let customerId =
+          (contactInfo.phone && custByPhone.get(contactInfo.phone)) ||
+          (contactInfo.email && custByEmail.get(contactInfo.email)) ||
+          (custName && custByName.get(custName)) ||
+          null;
+
+        if (!customerId) {
           const custRes = await tx.run(
             insertCustomerSql,
             custName, contactInfo.email, contactInfo.phone,
             addrInfo.fullAddress, addrInfo.city, addrInfo.province, addrInfo.zip
           );
           customerId = custRes.lastInsertRowid;
+          if (contactInfo.phone) custByPhone.set(contactInfo.phone, customerId);
+          if (contactInfo.email) custByEmail.set(contactInfo.email, customerId);
+          if (custName) custByName.set(custName, customerId);
         }
 
         let orderId = null;
@@ -420,6 +448,7 @@ export async function executeImport(filePath, mappingOverride = {}, duplicateStr
             totalAmount, totalAmount, 0, 0, financialStatus, fulfillmentStatus, trackingNumber, notes
           );
           orderId = orderRes.lastInsertRowid;
+          orderMap.set(orderNumber, { id: orderId, order_number: orderNumber, source: 'excel_import', manual_override: 0 });
         }
 
         const rawProduct = rowMap[mapping.product];
@@ -452,12 +481,12 @@ export async function executeImport(filePath, mappingOverride = {}, duplicateStr
 
           for (const pName of resolvedItems) {
             await tx.run(insertItemSql, orderId, pName, itemQty, itemPrice);
-            const existingProd = await tx.get('SELECT id FROM products WHERE title = ? LIMIT 1', pName);
-            if (!existingProd) {
+            if (!productTitles.has(pName)) {
               await tx.run(
                 'INSERT INTO products (title, selling_price, created_at, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)',
                 pName, itemPrice / itemQty
               );
+              productTitles.add(pName);
             }
           }
         } else {
@@ -509,8 +538,8 @@ export async function executeImport(filePath, mappingOverride = {}, duplicateStr
     INSERT INTO import_history (filename, file_type, total_rows, imported_rows, skipped_rows, error_count, details, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
   `,
-    filePath.split(/[/\\]/).pop(),
-    filePath.endsWith('.csv') ? 'CSV' : 'XLSX',
+    sourceFilename,
+    sourceFileType,
     importedRows + skippedRows,
     importedRows,
     skippedRows,
@@ -524,5 +553,61 @@ export async function executeImport(filePath, mappingOverride = {}, duplicateStr
     skippedRows,
     errorCount,
     errors
+  };
+}
+
+export function extractGoogleSheetId(urlOrId) {
+  if (!urlOrId) return null;
+  const trimmed = String(urlOrId).trim();
+  const match = trimmed.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+  if (match) return match[1];
+  if (/^[a-zA-Z0-9-_]{20,}$/.test(trimmed)) return trimmed;
+  return null;
+}
+
+export async function syncFromGoogleSheet(sheetUrl, duplicateStrategy = 'update') {
+  const sheetId = extractGoogleSheetId(sheetUrl);
+  if (!sheetId) {
+    throw new Error('Invalid Google Sheets URL. Please paste the full Google Sheet link.');
+  }
+
+  const exportUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=xlsx`;
+  const response = await fetch(exportUrl, { redirect: 'follow' });
+
+  if (!response.ok) {
+    throw new Error(`Unable to fetch Google Sheet (HTTP ${response.status}). Make sure sharing is set to "Anyone with the link can view".`);
+  }
+
+  const contentType = response.headers.get('content-type') || '';
+  if (contentType.includes('text/html')) {
+    throw new Error('Google Sheet returned a login page instead of spreadsheet data. Please set Share > "Anyone with the link can view".');
+  }
+
+  const arrayBuffer = await response.arrayBuffer();
+  const buffer = Buffer.from(arrayBuffer);
+
+  const result = await executeImport(
+    { buffer, filename: `GoogleSheet_${sheetId.slice(0, 8)}.xlsx`, fileType: 'GSHEET' },
+    {},
+    duplicateStrategy
+  );
+
+  const nowIso = new Date().toISOString();
+  await db.run(
+    `INSERT INTO application_settings (key, value, updated_at)
+     VALUES ('google_sheet_url', ?, CURRENT_TIMESTAMP)
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = CURRENT_TIMESTAMP`,
+    sheetUrl
+  );
+  await db.run(
+    `INSERT INTO application_settings (key, value, updated_at)
+     VALUES ('google_sheet_last_synced', ?, CURRENT_TIMESTAMP)
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = CURRENT_TIMESTAMP`,
+    nowIso
+  );
+
+  return {
+    ...result,
+    lastSyncedAt: nowIso
   };
 }

@@ -7,7 +7,8 @@ import {
   exportPaymentReport,
   exportCODReport,
   exportRefundReport,
-  exportProfitabilityReport
+  exportProfitabilityReport,
+  exportFullExpensesWorkbook
 } from '../services/excelExport.js';
 
 const router = express.Router();
@@ -28,6 +29,30 @@ router.get('/orders', async (req, res) => {
     res.send(buffer);
   } catch (err) {
     console.error('[Export Orders] Error:', err);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+/**
+ * GET /api/export/expenses-full
+ * Download all present expense/profit data + required missing COGS checklist
+ */
+router.get('/expenses-full', async (req, res) => {
+  try {
+    const today = new Date().toISOString().slice(0, 10);
+    const startDate = req.query.startDate || '2026-05-01';
+    const endDate = req.query.endDate || today;
+    const format = req.query.format === 'csv' ? 'csv' : 'xlsx';
+
+    const buffer = await exportFullExpensesWorkbook(startDate, endDate, format);
+    const contentType = format === 'csv' ? 'text/csv' : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+    const filename = `expenses_and_required_cogs_${startDate}_to_${endDate}.${format}`;
+
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send(buffer);
+  } catch (err) {
+    console.error('[Export Expenses Full] Error:', err);
     res.status(500).json({ success: false, error: err.message });
   }
 });

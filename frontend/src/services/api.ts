@@ -254,6 +254,32 @@ export const api = {
     return fetchJson<{ success: boolean; history: any[] }>('/import/history');
   },
 
+  getGoogleSheetConfig: () => {
+    return fetchJson<{ success: boolean; sheetUrl: string; lastSyncedAt: string | null }>('/import/google-sheet-config');
+  },
+
+  syncGoogleSheet: (sheetUrl: string, duplicateStrategy = 'update') => {
+    return fetchJson<{
+      success: boolean;
+      importedRows: number;
+      skippedRows: number;
+      errorCount: number;
+      errors: string[];
+      lastSyncedAt: string;
+    }>('/import/google-sheet-sync', {
+      method: 'POST',
+      body: JSON.stringify({ sheetUrl, duplicateStrategy })
+    });
+  },
+
+  getExpensesExportUrl: (startDate?: string, endDate?: string, format: 'xlsx' | 'csv' = 'xlsx') => {
+    const q = new URLSearchParams();
+    if (startDate) q.append('startDate', startDate);
+    if (endDate) q.append('endDate', endDate);
+    q.append('format', format);
+    return `${BASE_URL}/export/expenses-full?${q.toString()}`;
+  },
+
   // Products
   getProductAnalytics: (startDate?: string, endDate?: string, search?: string, limit?: number) => {
     const q = new URLSearchParams();

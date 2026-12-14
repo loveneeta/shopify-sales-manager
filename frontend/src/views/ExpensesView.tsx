@@ -7,7 +7,8 @@ import {
   CheckCircle2,
   TrendingUp,
   Percent,
-  MinusCircle
+  MinusCircle,
+  Download
 } from 'lucide-react';
 import { api } from '../services/api';
 import { ExpenseItem, ProfitSummary } from '../types';
@@ -185,18 +186,39 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({ dateRange }) => {
 
       {/* Expense Management Header & Table */}
       <div className="bg-white rounded-xl border border-slate-200/80 shadow-2xs overflow-hidden">
-        <div className="p-4 sm:p-5 border-b border-slate-100 flex items-center justify-between">
+        <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h3 className="text-sm font-bold text-slate-900">Recorded Expenses</h3>
             <p className="text-[11px] text-slate-500">Track and manage ad spends, courier charges, and packaging</p>
           </div>
-          <button
-            onClick={() => setIsModalOpen(true)}
-            className="inline-flex items-center px-3.5 py-2 rounded-lg text-xs font-semibold bg-emerald-800 hover:bg-emerald-900 text-white shadow-2xs transition"
-          >
-            <Plus className="w-3.5 h-3.5 mr-1" />
-            <span>Add Expense</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <a
+              href={api.getExpensesExportUrl(dateRange.startDate, dateRange.endDate, 'xlsx')}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center px-3 py-2 rounded-lg text-xs font-semibold border border-emerald-700 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 transition"
+              title="Download full Excel workbook with all recorded expenses, profit summary, and required product COGS checklist"
+            >
+              <Download className="w-3.5 h-3.5 mr-1.5 text-emerald-700" />
+              <span>Download All & Required (.xlsx)</span>
+            </a>
+            <a
+              href={api.getExpensesExportUrl(dateRange.startDate, dateRange.endDate, 'csv')}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center px-3 py-2 rounded-lg text-xs font-semibold border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 transition"
+            >
+              <Download className="w-3.5 h-3.5 mr-1.5 text-slate-500" />
+              <span>CSV</span>
+            </a>
+            <button
+              onClick={() => setIsModalOpen(true)}
+              className="inline-flex items-center px-3.5 py-2 rounded-lg text-xs font-semibold bg-emerald-800 hover:bg-emerald-900 text-white shadow-2xs transition cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5 mr-1" />
+              <span>Add Expense</span>
+            </button>
+          </div>
         </div>
 
         <div className="overflow-x-auto">
