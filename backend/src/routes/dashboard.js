@@ -13,14 +13,13 @@ const router = express.Router();
 /**
  * GET /api/dashboard/kpis
  */
-router.get('/kpis', (req, res) => {
+router.get('/kpis', async (req, res) => {
   try {
     const today = new Date().toISOString().slice(0, 10);
-    // Default to full active range or last 30 days if not provided
     const startDate = req.query.startDate || '2026-05-01';
     const endDate = req.query.endDate || today;
 
-    const data = getKPISummary(startDate, endDate);
+    const data = await getKPISummary(startDate, endDate);
     res.json({ success: true, ...data });
   } catch (err) {
     console.error('[Dashboard KPIs] Error:', err);
@@ -31,16 +30,18 @@ router.get('/kpis', (req, res) => {
 /**
  * GET /api/dashboard/charts
  */
-router.get('/charts', (req, res) => {
+router.get('/charts', async (req, res) => {
   try {
     const today = new Date().toISOString().slice(0, 10);
     const startDate = req.query.startDate || '2026-05-01';
     const endDate = req.query.endDate || today;
 
-    const dailySales = getDailySalesTrend(startDate, endDate);
-    const paymentBreakdown = getPaymentBreakdown(startDate, endDate);
-    const fulfillmentBreakdown = getFulfillmentBreakdown(startDate, endDate);
-    const monthlyComparison = getMonthlyRevenueComparison();
+    const [dailySales, paymentBreakdown, fulfillmentBreakdown, monthlyComparison] = await Promise.all([
+      getDailySalesTrend(startDate, endDate),
+      getPaymentBreakdown(startDate, endDate),
+      getFulfillmentBreakdown(startDate, endDate),
+      getMonthlyRevenueComparison()
+    ]);
 
     res.json({
       success: true,
@@ -58,16 +59,16 @@ router.get('/charts', (req, res) => {
 /**
  * GET /api/dashboard/recent-orders
  */
-router.get('/recent-orders', (req, res) => {
+router.get('/recent-orders', async (req, res) => {
   try {
-    const orders = db.prepare(`
+    const orders = await db.all(`
       SELECT
         id, order_number, order_name, order_date, customer_name,
         total_price, financial_status, fulfillment_status, tracking_number, source
       FROM orders
       ORDER BY order_date DESC, id DESC
       LIMIT 10
-    `).all();
+    `);
 
     res.json({ success: true, orders });
   } catch (err) {

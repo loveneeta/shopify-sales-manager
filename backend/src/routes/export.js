@@ -15,10 +15,10 @@ const router = express.Router();
 /**
  * GET /api/export/orders
  */
-router.get('/orders', (req, res) => {
+router.get('/orders', async (req, res) => {
   try {
     const { startDate, endDate, financialStatus, fulfillmentStatus, format = 'xlsx' } = req.query;
-    const buffer = exportOrders({ startDate, endDate, financialStatus, fulfillmentStatus, format });
+    const buffer = await exportOrders({ startDate, endDate, financialStatus, fulfillmentStatus, format });
 
     const contentType = format === 'csv' ? 'text/csv' : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
     const filename = `shopify_orders_${new Date().toISOString().slice(0, 10)}.${format}`;
@@ -35,7 +35,7 @@ router.get('/orders', (req, res) => {
 /**
  * GET /api/export/report/:reportType
  */
-router.get('/report/:reportType', (req, res) => {
+router.get('/report/:reportType', async (req, res) => {
   try {
     const { reportType } = req.params;
     const format = req.query.format === 'csv' ? 'csv' : 'xlsx';
@@ -48,31 +48,31 @@ router.get('/report/:reportType', (req, res) => {
 
     switch (reportType) {
       case 'daily-sales':
-        buffer = exportDailySalesReport(startDate, endDate, format);
+        buffer = await exportDailySalesReport(startDate, endDate, format);
         baseFilename = `daily_sales_report_${startDate}_to_${endDate}`;
         break;
       case 'monthly-sales':
-        buffer = exportMonthlySalesReport(format);
+        buffer = await exportMonthlySalesReport(format);
         baseFilename = `monthly_sales_report_${today}`;
         break;
       case 'product-performance':
-        buffer = exportProductReport(startDate, endDate, format);
+        buffer = await exportProductReport(startDate, endDate, format);
         baseFilename = `product_performance_${startDate}_to_${endDate}`;
         break;
       case 'payment-collection':
-        buffer = exportPaymentReport(startDate, endDate, format);
+        buffer = await exportPaymentReport(startDate, endDate, format);
         baseFilename = `payment_collection_${startDate}_to_${endDate}`;
         break;
       case 'cod-reconciliation':
-        buffer = exportCODReport(startDate, endDate, format);
+        buffer = await exportCODReport(startDate, endDate, format);
         baseFilename = `cod_reconciliation_${startDate}_to_${endDate}`;
         break;
       case 'refunds':
-        buffer = exportRefundReport(startDate, endDate, format);
+        buffer = await exportRefundReport(startDate, endDate, format);
         baseFilename = `refund_return_report_${startDate}_to_${endDate}`;
         break;
       case 'profitability':
-        buffer = exportProfitabilityReport(startDate, endDate, format);
+        buffer = await exportProfitabilityReport(startDate, endDate, format);
         baseFilename = `profitability_report_${startDate}_to_${endDate}`;
         break;
       default:

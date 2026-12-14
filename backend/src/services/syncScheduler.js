@@ -11,7 +11,7 @@ export function initSyncScheduler() {
   cronTask = cron.schedule('*/15 * * * *', async () => {
     console.log('[Sync Scheduler] Running scheduled Shopify sync...');
     try {
-      const activeStore = db.prepare('SELECT id, is_active FROM stores WHERE is_active = 1 LIMIT 1').get();
+      const activeStore = await db.get('SELECT id, is_active FROM stores WHERE is_active = 1 LIMIT 1');
       if (!activeStore) {
         console.log('[Sync Scheduler] No active Shopify store configured. Skipping.');
         return;

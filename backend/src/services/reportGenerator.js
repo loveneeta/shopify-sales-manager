@@ -50,45 +50,56 @@ export function getDateList(startDate, endDate) {
 /**
  * Calculate daily breakdown for a date range
  */
-export function calculateDailyReport(startDate, endDate) {
+export async function calculateDailyReport(startDate, endDate) {
   const dates = getDateList(startDate, endDate);
 
-  const getDaySalesStmt = db.prepare(`
-    SELECT
-      COUNT(CASE WHEN fulfillment_status != 'Cancelled' THEN 1 END) as validOrders,
-      COALESCE(SUM(CASE WHEN fulfillment_status != 'Cancelled' THEN total_price ELSE 0 END), 0.0) as grossSales,
-      COALESCE(SUM(CASE WHEN fulfillment_status != 'Cancelled' THEN total_discounts ELSE 0 END), 0.0) as discounts,
-      COALESCE(SUM(CASE WHEN financial_status = 'REFUNDED' OR fulfillment_status = 'Cancelled' THEN total_price ELSE 0 END), 0.0) as refunds,
-      COUNT(CASE WHEN financial_status = 'PAID' AND fulfillment_status != 'Cancelled' THEN 1 END) as paidOrders,
-      COALESCE(SUM(CASE WHEN financial_status = 'PAID' AND fulfillment_status != 'Cancelled' THEN total_price ELSE 0 END), 0.0) as paidSales,
-      COUNT(CASE WHEN financial_status = 'COD' AND fulfillment_status != 'Cancelled' THEN 1 END) as codOrders,
-      COALESCE(SUM(CASE WHEN financial_status = 'COD' AND fulfillment_status != 'Cancelled' THEN total_price ELSE 0 END), 0.0) as codSales,
-      COUNT(CASE WHEN financial_status = 'PENDING' OR fulfillment_status = 'Pending' THEN 1 END) as pendingOrders,
-      COUNT(CASE WHEN fulfillment_status = 'Cancelled' THEN 1 END) as cancelledOrders
-    FROM orders
-    WHERE order_date = ?
-  `);
+  const [salesRows, unitRows, expenseRows] = await Promise.all([
+    db.all(`
+      SELECT
+        order_date as date,
+        COUNT(CASE WHEN fulfillment_status != 'Cancelled' THEN 1 END)::int as "validOrders",
+        COALESCE(SUM(CASE WHEN fulfillment_status != 'Cancelled' THEN total_price ELSE 0 END), 0.0)::float as "grossSales",
+        COALESCE(SUM(CASE WHEN fulfillment_status != 'Cancelled' THEN total_discounts ELSE 0 END), 0.0)::float as discounts,
+        COALESCE(SUM(CASE WHEN financial_status = 'REFUNDED' OR fulfillment_status = 'Cancelled' THEN total_price ELSE 0 END), 0.0)::float as refunds,
+        COUNT(CASE WHEN financial_status = 'PAID' AND fulfillment_status != 'Cancelled' THEN 1 END)::int as "paidOrders",
+        COALESCE(SUM(CASE WHEN financial_status = 'PAID' AND fulfillment_status != 'Cancelled' THEN total_price ELSE 0 END), 0.0)::float as "paidSales",
+        COUNT(CASE WHEN financial_status = 'COD' AND fulfillment_status != 'Cancelled' THEN 1 END)::int as "codOrders",
+        COALESCE(SUM(CASE WHEN financial_status = 'COD' AND fulfillment_status != 'Cancelled' THEN total_price ELSE 0 END), 0.0)::float as "codSales",
+        COUNT(CASE WHEN financial_status = 'PENDING' OR fulfillment_status = 'Pending' THEN 1 END)::int as "pendingOrders",
+        COUNT(CASE WHEN fulfillment_status = 'Cancelled' THEN 1 END)::int as "cancelledOrders"
+      FROM orders
+      WHERE order_date >= ? AND order_date <= ?
+      GROUP BY order_date
+    `, startDate, endDate),
+    db.all(`
+      SELECT o.order_date as date, COALESCE(SUM(oi.quantity), 0)::int as "totalUnits"
+      FROM order_items oi
+      JOIN orders o ON oi.order_id = o.id
+      WHERE o.order_date >= ? AND o.order_date <= ? AND o.fulfillment_status != 'Cancelled'
+      GROUP BY o.order_date
+    `, startDate, endDate),
+    db.all(`
+      SELECT expense_date as date, category, COALESCE(SUM(amount), 0.0)::float as "totalAmount"
+      FROM expenses
+      WHERE expense_date >= ? AND expense_date <= ?
+      GROUP BY expense_date, category
+    `, startDate, endDate)
+  ]);
 
-  const getDayUnitsStmt = db.prepare(`
-    SELECT COALESCE(SUM(oi.quantity), 0) as totalUnits
-    FROM order_items oi
-    JOIN orders o ON oi.order_id = o.id
-    WHERE o.order_date = ? AND o.fulfillment_status != 'Cancelled'
-  `);
-
-  const getDayExpensesStmt = db.prepare(`
-    SELECT category, COALESCE(SUM(amount), 0.0) as totalAmount
-    FROM expenses
-    WHERE expense_date = ?
-    GROUP BY category
-  `);
+  const salesByDate = new Map(salesRows.map(r => [r.date, r]));
+  const unitsByDate = new Map(unitRows.map(r => [r.date, r]));
+  const expByDate = new Map();
+  for (const e of expenseRows) {
+    if (!expByDate.has(e.date)) expByDate.set(e.date, []);
+    expByDate.get(e.date).push(e);
+  }
 
   const dailyList = [];
 
   for (const date of dates) {
-    const s = getDaySalesStmt.get(date) || {};
-    const u = getDayUnitsStmt.get(date) || {};
-    const expRows = getDayExpensesStmt.all(date) || [];
+    const s = salesByDate.get(date) || {};
+    const u = unitsByDate.get(date) || {};
+    const expRows = expByDate.get(date) || [];
 
     const validOrders = s.validOrders || 0;
     const grossSales = s.grossSales || 0.0;
@@ -383,15 +394,14 @@ export function generateWhatsAppMessage(reportData, customSettings = {}, format 
 /**
  * Save generated report to history
  */
-export function saveReportHistory({ reportType, startDate, endDate, totalOrders, totalSales, totalExpenses, netBalance, messageContent, customSettings }) {
-  const stmt = db.prepare(`
+export async function saveReportHistory({ reportType, startDate, endDate, totalOrders, totalSales, totalExpenses, netBalance, messageContent, customSettings }) {
+  const res = await db.run(`
     INSERT INTO generated_reports (
       report_type, start_date, end_date, total_orders, total_sales, total_expenses, net_balance,
       message_content, customization_settings, generated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-  `);
-
-  const res = stmt.run(
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+    RETURNING id
+  `,
     reportType,
     startDate,
     endDate,
@@ -409,14 +419,14 @@ export function saveReportHistory({ reportType, startDate, endDate, totalOrders,
 /**
  * Get monthly consolidated report breakdown
  */
-export function calculateMonthlyReport(yearMonth) {
+export async function calculateMonthlyReport(yearMonth) {
   // yearMonth format: "YYYY-MM" e.g. "2026-11"
   const startDate = `${yearMonth}-01`;
   const [y, m] = yearMonth.split('-').map(Number);
   const lastDay = new Date(y, m, 0).getDate();
   const endDate = `${yearMonth}-${String(lastDay).padStart(2, '0')}`;
 
-  const reportData = calculateDailyReport(startDate, endDate);
+  const reportData = await calculateDailyReport(startDate, endDate);
 
   // Filter out days with zero orders and zero expenses if preferred, or keep all
   const activeDays = reportData.dailyList.filter(d => d.validOrders > 0 || d.expenses.totalExpenses > 0);

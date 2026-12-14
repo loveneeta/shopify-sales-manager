@@ -18,7 +18,7 @@ function workbookToBuffer(wb, format = 'xlsx') {
 /**
  * Export Orders List
  */
-export function exportOrders({ startDate, endDate, financialStatus, fulfillmentStatus, format = 'xlsx' } = {}) {
+export async function exportOrders({ startDate, endDate, financialStatus, fulfillmentStatus, format = 'xlsx' } = {}) {
   let query = `
     SELECT
       o.order_number as "Order #",
@@ -30,8 +30,8 @@ export function exportOrders({ startDate, endDate, financialStatus, fulfillmentS
       o.city as "City",
       o.province as "State",
       o.zip as "Pincode",
-      (SELECT GROUP_CONCAT(product_name, ' + ') FROM order_items WHERE order_id = o.id) as "Products",
-      (SELECT SUM(quantity) FROM order_items WHERE order_id = o.id) as "Total Qty",
+      (SELECT STRING_AGG(product_name, ' + ') FROM order_items WHERE order_id = o.id) as "Products",
+      (SELECT COALESCE(SUM(quantity), 0)::int FROM order_items WHERE order_id = o.id) as "Total Qty",
       o.total_price as "Total Price (INR)",
       o.financial_status as "Payment Status",
       o.fulfillment_status as "Fulfillment Status",
@@ -58,7 +58,7 @@ export function exportOrders({ startDate, endDate, financialStatus, fulfillmentS
 
   query += ` ORDER BY o.order_date DESC, o.id DESC`;
 
-  const rows = db.prepare(query).all(...params);
+  const rows = await db.all(query, ...params);
 
   const wb = xlsx.utils.book_new();
   const ws = xlsx.utils.json_to_sheet(rows);
@@ -70,8 +70,8 @@ export function exportOrders({ startDate, endDate, financialStatus, fulfillmentS
 /**
  * Export Daily Sales Report
  */
-export function exportDailySalesReport(startDate, endDate, format = 'xlsx') {
-  const trend = getDailySalesTrend(startDate, endDate);
+export async function exportDailySalesReport(startDate, endDate, format = 'xlsx') {
+  const trend = await getDailySalesTrend(startDate, endDate);
   const rows = trend.map(t => ({
     'Date': t.date,
     'Total Orders': t.orders,
@@ -90,19 +90,19 @@ export function exportDailySalesReport(startDate, endDate, format = 'xlsx') {
 /**
  * Export Monthly Sales Report
  */
-export function exportMonthlySalesReport(format = 'xlsx') {
-  const rows = db.prepare(`
+export async function exportMonthlySalesReport(format = 'xlsx') {
+  const rows = await db.all(`
     SELECT
-      strftime('%Y-%m', order_date) as "Month",
-      COUNT(*) as "Total Orders",
-      COALESCE(SUM(total_price), 0.0) as "Gross Sales (INR)",
-      COALESCE(SUM(CASE WHEN financial_status = 'PAID' THEN total_price ELSE 0 END), 0.0) as "Paid Sales (INR)",
-      COALESCE(SUM(CASE WHEN financial_status = 'COD' THEN total_price ELSE 0 END), 0.0) as "COD Sales (INR)",
-      ROUND(AVG(total_price), 2) as "AOV (INR)"
+      SUBSTRING(order_date, 1, 7) as "Month",
+      COUNT(*)::int as "Total Orders",
+      COALESCE(SUM(total_price), 0.0)::float as "Gross Sales (INR)",
+      COALESCE(SUM(CASE WHEN financial_status = 'PAID' THEN total_price ELSE 0 END), 0.0)::float as "Paid Sales (INR)",
+      COALESCE(SUM(CASE WHEN financial_status = 'COD' THEN total_price ELSE 0 END), 0.0)::float as "COD Sales (INR)",
+      ROUND(AVG(total_price)::numeric, 2)::float as "AOV (INR)"
     FROM orders
-    GROUP BY strftime('%Y-%m', order_date)
+    GROUP BY SUBSTRING(order_date, 1, 7)
     ORDER BY "Month" ASC
-  `).all();
+  `);
 
   const wb = xlsx.utils.book_new();
   const ws = xlsx.utils.json_to_sheet(rows);
@@ -113,8 +113,8 @@ export function exportMonthlySalesReport(format = 'xlsx') {
 /**
  * Export Product Performance Report
  */
-export function exportProductReport(startDate, endDate, format = 'xlsx') {
-  const products = getProductAnalytics(startDate, endDate, '', 500);
+export async function exportProductReport(startDate, endDate, format = 'xlsx') {
+  const products = await getProductAnalytics(startDate, endDate, '', 500);
   const rows = products.map((p, idx) => ({
     'Rank': idx + 1,
     'Product Name': p.productName,
@@ -134,8 +134,8 @@ export function exportProductReport(startDate, endDate, format = 'xlsx') {
 /**
  * Export Payment Collection Report (Paid vs COD)
  */
-export function exportPaymentReport(startDate, endDate, format = 'xlsx') {
-  const rows = db.prepare(`
+export async function exportPaymentReport(startDate, endDate, format = 'xlsx') {
+  const rows = await db.all(`
     SELECT
       o.order_number as "Order #",
       o.order_date as "Date",
@@ -147,7 +147,7 @@ export function exportPaymentReport(startDate, endDate, format = 'xlsx') {
     FROM orders o
     WHERE o.order_date >= ? AND o.order_date <= ?
     ORDER BY o.order_date DESC
-  `).all(startDate, endDate);
+  `, startDate, endDate);
 
   const wb = xlsx.utils.book_new();
   const ws = xlsx.utils.json_to_sheet(rows);
@@ -158,8 +158,8 @@ export function exportPaymentReport(startDate, endDate, format = 'xlsx') {
 /**
  * Export COD Reconciliation Report
  */
-export function exportCODReport(startDate, endDate, format = 'xlsx') {
-  const rows = db.prepare(`
+export async function exportCODReport(startDate, endDate, format = 'xlsx') {
+  const rows = await db.all(`
     SELECT
       o.order_number as "Order #",
       o.order_date as "Order Date",
@@ -173,7 +173,7 @@ export function exportCODReport(startDate, endDate, format = 'xlsx') {
     FROM orders o
     WHERE o.financial_status = 'COD' AND o.order_date >= ? AND o.order_date <= ?
     ORDER BY o.order_date DESC
-  `).all(startDate, endDate);
+  `, startDate, endDate);
 
   const wb = xlsx.utils.book_new();
   const ws = xlsx.utils.json_to_sheet(rows);
@@ -184,8 +184,8 @@ export function exportCODReport(startDate, endDate, format = 'xlsx') {
 /**
  * Export Refund & RTO Report
  */
-export function exportRefundReport(startDate, endDate, format = 'xlsx') {
-  const rows = db.prepare(`
+export async function exportRefundReport(startDate, endDate, format = 'xlsx') {
+  const rows = await db.all(`
     SELECT
       o.order_number as "Order #",
       o.order_date as "Date",
@@ -198,7 +198,7 @@ export function exportRefundReport(startDate, endDate, format = 'xlsx') {
     WHERE (o.financial_status = 'REFUNDED' OR o.fulfillment_status IN ('RTO', 'Cancelled', 'Lost'))
       AND o.order_date >= ? AND o.order_date <= ?
     ORDER BY o.order_date DESC
-  `).all(startDate, endDate);
+  `, startDate, endDate);
 
   const wb = xlsx.utils.book_new();
   const ws = xlsx.utils.json_to_sheet(rows);
@@ -209,8 +209,8 @@ export function exportRefundReport(startDate, endDate, format = 'xlsx') {
 /**
  * Export Profitability Report
  */
-export function exportProfitabilityReport(startDate, endDate, format = 'xlsx') {
-  const p = getExpensesAndProfit(startDate, endDate);
+export async function exportProfitabilityReport(startDate, endDate, format = 'xlsx') {
+  const p = await getExpensesAndProfit(startDate, endDate);
   const rows = [
     { 'Metric': 'Gross Sales Revenue', 'Amount (INR)': p.grossSales },
     { 'Metric': 'Discounts Given', 'Amount (INR)': -p.discounts },

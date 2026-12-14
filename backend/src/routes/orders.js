@@ -7,7 +7,7 @@ const router = express.Router();
  * GET /api/orders
  * Pagination, Search, Filter, Sort
  */
-router.get('/', (req, res) => {
+router.get('/', async (req, res) => {
   try {
     const page = parseInt(req.query.page) || 1;
     const limit = parseInt(req.query.limit) || 25;
@@ -29,12 +29,12 @@ router.get('/', (req, res) => {
 
     if (search) {
       whereClause += ` AND (
-        o.order_number LIKE ? OR
-        o.customer_name LIKE ? OR
-        o.customer_phone LIKE ? OR
-        o.customer_email LIKE ? OR
-        o.tracking_number LIKE ? OR
-        EXISTS (SELECT 1 FROM order_items oi WHERE oi.order_id = o.id AND oi.product_name LIKE ?)
+        o.order_number ILIKE ? OR
+        o.customer_name ILIKE ? OR
+        o.customer_phone ILIKE ? OR
+        o.customer_email ILIKE ? OR
+        o.tracking_number ILIKE ? OR
+        EXISTS (SELECT 1 FROM order_items oi WHERE oi.order_id = o.id AND oi.product_name ILIKE ?)
       )`;
       const s = `%${search}%`;
       params.push(s, s, s, s, s, s);
@@ -65,28 +65,28 @@ router.get('/', (req, res) => {
       params.push(source);
     }
 
-    // Count query
-    const countSql = `SELECT COUNT(*) as total FROM orders o ${whereClause}`;
-    const totalCount = db.prepare(countSql).get(...params).total;
-
-    // Allowed sort columns
     const allowedSorts = ['order_date', 'order_number', 'total_price', 'customer_name', 'financial_status', 'fulfillment_status'];
     const safeSort = allowedSorts.includes(sortBy) ? sortBy : 'order_date';
     const safeOrder = sortOrder.toUpperCase() === 'ASC' ? 'ASC' : 'DESC';
 
+    const countSql = `SELECT COUNT(*)::int as total FROM orders o ${whereClause}`;
     const ordersSql = `
       SELECT
         o.*,
-        (SELECT COUNT(*) FROM order_items oi WHERE oi.order_id = o.id) as itemCount,
-        (SELECT GROUP_CONCAT(oi.product_name, ' | ') FROM order_items oi WHERE oi.order_id = o.id) as productSummary,
-        (SELECT SUM(oi.quantity) FROM order_items oi WHERE oi.order_id = o.id) as totalQuantity
+        (SELECT COUNT(*)::int FROM order_items oi WHERE oi.order_id = o.id) as "itemCount",
+        (SELECT STRING_AGG(oi.product_name, ' | ') FROM order_items oi WHERE oi.order_id = o.id) as "productSummary",
+        (SELECT COALESCE(SUM(oi.quantity), 0)::int FROM order_items oi WHERE oi.order_id = o.id) as "totalQuantity"
       FROM orders o
       ${whereClause}
       ORDER BY o.${safeSort} ${safeOrder}, o.id DESC
       LIMIT ? OFFSET ?
     `;
 
-    const orders = db.prepare(ordersSql).all(...params, limit, offset);
+    const [countRow, orders] = await Promise.all([
+      db.get(countSql, ...params),
+      db.all(ordersSql, ...params, limit, offset)
+    ]);
+    const totalCount = countRow?.total || 0;
 
     res.json({
       success: true,
@@ -108,16 +108,18 @@ router.get('/', (req, res) => {
  * GET /api/orders/:id
  * Full order details with items, customer, refunds
  */
-router.get('/:id', (req, res) => {
+router.get('/:id', async (req, res) => {
   try {
-    const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(req.params.id);
+    const order = await db.get('SELECT * FROM orders WHERE id = ?', req.params.id);
     if (!order) {
       return res.status(404).json({ success: false, error: 'Order not found' });
     }
 
-    const items = db.prepare('SELECT * FROM order_items WHERE order_id = ?').all(order.id);
-    const customer = order.customer_id ? db.prepare('SELECT * FROM customers WHERE id = ?').get(order.customer_id) : null;
-    const refunds = db.prepare('SELECT * FROM refunds WHERE order_id = ?').all(order.id);
+    const [items, customer, refunds] = await Promise.all([
+      db.all('SELECT * FROM order_items WHERE order_id = ?', order.id),
+      order.customer_id ? db.get('SELECT * FROM customers WHERE id = ?', order.customer_id) : Promise.resolve(null),
+      db.all('SELECT * FROM refunds WHERE order_id = ?', order.id)
+    ]);
 
     res.json({
       success: true,
@@ -138,7 +140,7 @@ router.get('/:id', (req, res) => {
  * POST /api/orders
  * Add order manually
  */
-router.post('/', (req, res) => {
+router.post('/', async (req, res) => {
   try {
     const {
       orderNumber,
@@ -164,20 +166,19 @@ router.post('/', (req, res) => {
     }
 
     const cleanOrderNumber = String(orderNumber).replace(/^[#\s]+/, '').trim();
-    const existing = db.prepare('SELECT id FROM orders WHERE order_number = ?').get(cleanOrderNumber);
+    const existing = await db.get('SELECT id FROM orders WHERE order_number = ?', cleanOrderNumber);
     if (existing) {
       return res.status(400).json({ success: false, error: `Order #${cleanOrderNumber} already exists in database.` });
     }
 
-    db.exec('BEGIN TRANSACTION;');
-    try {
-      // Find or create customer
+    const orderId = await db.transaction(async (tx) => {
       let customerId = null;
       if (customerName || customerPhone || customerEmail) {
-        const custRes = db.prepare(`
+        const custRes = await tx.run(`
           INSERT INTO customers (full_name, email, phone, address_line1, city, province, zip, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
-        `).run(
+          VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+          RETURNING id
+        `,
           customerName || 'Customer', customerEmail || '', customerPhone || '',
           shippingAddress || '', city || '', province || '', zip || ''
         );
@@ -185,7 +186,7 @@ router.post('/', (req, res) => {
       }
 
       const total = parseFloat(totalPrice) || 0.0;
-      const orderRes = db.prepare(`
+      const orderRes = await tx.run(`
         INSERT INTO orders (
           order_number, order_name, order_date, customer_id, customer_name, customer_email, customer_phone,
           shipping_address, city, province, zip, total_price, subtotal_price, total_discounts, total_tax,
@@ -195,9 +196,10 @@ router.post('/', (req, res) => {
           ?, ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?, 0, 0,
           'INR', ?, ?, ?, ?,
-          ?, 'manual', 1, 1, datetime('now'), datetime('now')
+          ?, 'manual', 1, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
         )
-      `).run(
+        RETURNING id
+      `,
         cleanOrderNumber, `#${cleanOrderNumber}`, orderDate, customerId,
         customerName || '', customerEmail || '', customerPhone || '',
         shippingAddress || '', city || '', province || '', zip || '',
@@ -205,28 +207,25 @@ router.post('/', (req, res) => {
         notes || ''
       );
 
-      const orderId = orderRes.lastInsertRowid;
+      const newOrderId = orderRes.lastInsertRowid;
 
-      // Add line items
-      const insertItemStmt = db.prepare(`
+      const insertItemSql = `
         INSERT INTO order_items (order_id, product_name, quantity, price, created_at)
-        VALUES (?, ?, ?, ?, datetime('now'))
-      `);
+        VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+      `;
 
       if (items.length > 0) {
         for (const it of items) {
-          insertItemStmt.run(orderId, it.productName || 'Item', parseInt(it.quantity) || 1, parseFloat(it.price) || 0);
+          await tx.run(insertItemSql, newOrderId, it.productName || 'Item', parseInt(it.quantity) || 1, parseFloat(it.price) || 0);
         }
       } else {
-        insertItemStmt.run(orderId, 'Item', 1, total);
+        await tx.run(insertItemSql, newOrderId, 'Item', 1, total);
       }
 
-      db.exec('COMMIT;');
-      res.json({ success: true, orderId, message: `Order #${cleanOrderNumber} created successfully.` });
-    } catch (err) {
-      db.exec('ROLLBACK;');
-      throw err;
-    }
+      return newOrderId;
+    });
+
+    res.json({ success: true, orderId, message: `Order #${cleanOrderNumber} created successfully.` });
   } catch (err) {
     console.error('[Order Create] Error:', err);
     res.status(500).json({ success: false, error: err.message });
@@ -237,9 +236,9 @@ router.post('/', (req, res) => {
  * PUT /api/orders/:id
  * Edit order
  */
-router.put('/:id', (req, res) => {
+router.put('/:id', async (req, res) => {
   try {
-    const existing = db.prepare('SELECT * FROM orders WHERE id = ?').get(req.params.id);
+    const existing = await db.get('SELECT * FROM orders WHERE id = ?', req.params.id);
     if (!existing) {
       return res.status(404).json({ success: false, error: 'Order not found' });
     }
@@ -263,11 +262,10 @@ router.put('/:id', (req, res) => {
       manualOverride = true
     } = req.body;
 
-    db.exec('BEGIN TRANSACTION;');
-    try {
+    await db.transaction(async (tx) => {
       const total = totalPrice !== undefined ? parseFloat(totalPrice) : existing.total_price;
 
-      db.prepare(`
+      await tx.run(`
         UPDATE orders SET
           order_date = COALESCE(?, order_date),
           customer_name = COALESCE(?, customer_name),
@@ -284,33 +282,27 @@ router.put('/:id', (req, res) => {
           tracking_company = COALESCE(?, tracking_company),
           notes = COALESCE(?, notes),
           manual_override = ?,
-          updated_at = datetime('now')
+          updated_at = CURRENT_TIMESTAMP
         WHERE id = ?
-      `).run(
-        orderDate, customerName, customerPhone, customerEmail,
-        shippingAddress, city, province, zip, total,
-        financialStatus, fulfillmentStatus, trackingNumber, trackingCompany,
-        notes, manualOverride ? 1 : existing.manual_override, existing.id
+      `,
+        orderDate ?? null, customerName ?? null, customerPhone ?? null, customerEmail ?? null,
+        shippingAddress ?? null, city ?? null, province ?? null, zip ?? null, total,
+        financialStatus ?? null, fulfillmentStatus ?? null, trackingNumber ?? null, trackingCompany ?? null,
+        notes ?? null, manualOverride ? 1 : existing.manual_override, existing.id
       );
 
-      // If items provided, replace items
       if (Array.isArray(items) && items.length > 0) {
-        db.prepare('DELETE FROM order_items WHERE order_id = ?').run(existing.id);
-        const insertItem = db.prepare(`
-          INSERT INTO order_items (order_id, product_name, quantity, price, created_at)
-          VALUES (?, ?, ?, ?, datetime('now'))
-        `);
+        await tx.run('DELETE FROM order_items WHERE order_id = ?', existing.id);
         for (const it of items) {
-          insertItem.run(existing.id, it.productName || 'Item', parseInt(it.quantity) || 1, parseFloat(it.price) || 0);
+          await tx.run(`
+            INSERT INTO order_items (order_id, product_name, quantity, price, created_at)
+            VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+          `, existing.id, it.productName || 'Item', parseInt(it.quantity) || 1, parseFloat(it.price) || 0);
         }
       }
+    });
 
-      db.exec('COMMIT;');
-      res.json({ success: true, message: `Order #${existing.order_number} updated successfully.` });
-    } catch (err) {
-      db.exec('ROLLBACK;');
-      throw err;
-    }
+    res.json({ success: true, message: `Order #${existing.order_number} updated successfully.` });
   } catch (err) {
     console.error('[Order Update] Error:', err);
     res.status(500).json({ success: false, error: err.message });
@@ -321,14 +313,13 @@ router.put('/:id', (req, res) => {
  * DELETE /api/orders/:id
  * Delete manually created order (or guard Shopify-originated orders)
  */
-router.delete('/:id', (req, res) => {
+router.delete('/:id', async (req, res) => {
   try {
-    const existing = db.prepare('SELECT * FROM orders WHERE id = ?').get(req.params.id);
+    const existing = await db.get('SELECT * FROM orders WHERE id = ?', req.params.id);
     if (!existing) {
       return res.status(404).json({ success: false, error: 'Order not found' });
     }
 
-    // Protection rule: Never delete Shopify-originated data without explicit force
     const force = req.query.force === 'true';
     if (existing.source === 'shopify' && !force) {
       return res.status(403).json({
@@ -337,17 +328,13 @@ router.delete('/:id', (req, res) => {
       });
     }
 
-    db.exec('BEGIN TRANSACTION;');
-    try {
-      db.prepare('DELETE FROM order_items WHERE order_id = ?').run(existing.id);
-      db.prepare('DELETE FROM refunds WHERE order_id = ?').run(existing.id);
-      db.prepare('DELETE FROM orders WHERE id = ?').run(existing.id);
-      db.exec('COMMIT;');
-      res.json({ success: true, message: `Order #${existing.order_number} deleted.` });
-    } catch (err) {
-      db.exec('ROLLBACK;');
-      throw err;
-    }
+    await db.transaction(async (tx) => {
+      await tx.run('DELETE FROM order_items WHERE order_id = ?', existing.id);
+      await tx.run('DELETE FROM refunds WHERE order_id = ?', existing.id);
+      await tx.run('DELETE FROM orders WHERE id = ?', existing.id);
+    });
+
+    res.json({ success: true, message: `Order #${existing.order_number} deleted.` });
   } catch (err) {
     console.error('[Order Delete] Error:', err);
     res.status(500).json({ success: false, error: err.message });

@@ -1,208 +1,287 @@
-import { DatabaseSync } from 'node:sqlite';
+import { Pool, neon } from '@neondatabase/serverless';
+import dotenv from 'dotenv';
 import path from 'path';
-import fs from 'fs';
 import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Data directory
-const isVercel = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
-const dataDir = isVercel ? '/tmp/data' : path.resolve(__dirname, '../../data');
-if (!fs.existsSync(dataDir)) {
-  fs.mkdirSync(dataDir, { recursive: true });
+// Load .env from backend/.env or project root if present
+dotenv.config({ path: path.resolve(__dirname, '../../.env') });
+dotenv.config();
+
+const DATABASE_URL = process.env.DATABASE_URL;
+if (!DATABASE_URL) {
+  console.error('[Database] Missing DATABASE_URL environment variable.');
 }
 
-const dbPath = path.join(dataDir, 'shopify_sales.sqlite');
-console.log(`[Database] Initializing SQLite at: ${dbPath}`);
+const sqlClient = DATABASE_URL ? neon(DATABASE_URL) : null;
+const pool = DATABASE_URL ? new Pool({ connectionString: DATABASE_URL }) : null;
 
-const db = new DatabaseSync(dbPath);
+export const dbPath = 'neon-postgresql';
 
-// Enable WAL mode & foreign keys for high performance & reliability
-try {
-  db.exec('PRAGMA journal_mode = WAL;');
-  db.exec('PRAGMA foreign_keys = ON;');
-} catch (e) {
-  console.warn('[Database] PRAGMA config warning:', e.message);
+/**
+ * Convert SQLite-style `?` placeholders to PostgreSQL `$1, $2, ...` outside single quotes.
+ */
+function toPgParams(sql) {
+  let idx = 0;
+  let inSingleQuote = false;
+  let out = '';
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    if (ch === "'" && sql[i - 1] !== '\\') {
+      inSingleQuote = !inSingleQuote;
+      out += ch;
+    } else if (ch === '?' && !inSingleQuote) {
+      idx++;
+      out += `$${idx}`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
 }
 
-// Initialize tables
-db.exec(`
-CREATE TABLE IF NOT EXISTS stores (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  shop_domain TEXT NOT NULL UNIQUE,
-  access_token TEXT NOT NULL,
-  name TEXT,
-  currency TEXT DEFAULT 'INR',
-  timezone TEXT DEFAULT 'Asia/Kolkata',
-  is_active INTEGER DEFAULT 1,
-  last_synced_at TEXT,
-  auto_sync_interval INTEGER DEFAULT 15,
-  created_at TEXT DEFAULT (datetime('now')),
-  updated_at TEXT DEFAULT (datetime('now'))
-);
+function assertConfigured() {
+  if (!sqlClient || !pool) {
+    throw new Error('Database is not configured. Set DATABASE_URL environment variable.');
+  }
+}
 
-CREATE TABLE IF NOT EXISTS customers (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  shopify_customer_id TEXT UNIQUE,
-  first_name TEXT,
-  last_name TEXT,
-  full_name TEXT,
-  email TEXT,
-  phone TEXT,
-  address_line1 TEXT,
-  address_line2 TEXT,
-  city TEXT,
-  province TEXT,
-  zip TEXT,
-  country TEXT DEFAULT 'India',
-  created_at TEXT DEFAULT (datetime('now')),
-  updated_at TEXT DEFAULT (datetime('now'))
-);
+let schemaPromise = null;
 
-CREATE TABLE IF NOT EXISTS products (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  shopify_product_id TEXT UNIQUE,
-  title TEXT NOT NULL,
-  sku TEXT,
-  cost_price REAL DEFAULT 0.0,
-  selling_price REAL DEFAULT 0.0,
-  category TEXT,
-  created_at TEXT DEFAULT (datetime('now')),
-  updated_at TEXT DEFAULT (datetime('now'))
-);
+export async function ensureSchema() {
+  assertConfigured();
+  if (!schemaPromise) {
+    schemaPromise = (async () => {
+      const statements = [
+        `CREATE TABLE IF NOT EXISTS stores (
+          id SERIAL PRIMARY KEY,
+          shop_domain VARCHAR(255) NOT NULL UNIQUE,
+          access_token TEXT NOT NULL,
+          name VARCHAR(255),
+          currency VARCHAR(10) DEFAULT 'INR',
+          timezone VARCHAR(100) DEFAULT 'Asia/Kolkata',
+          is_active INTEGER DEFAULT 1,
+          last_synced_at TIMESTAMPTZ,
+          auto_sync_interval INTEGER DEFAULT 15,
+          created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+        )`,
+        `CREATE TABLE IF NOT EXISTS customers (
+          id SERIAL PRIMARY KEY,
+          shopify_customer_id VARCHAR(255) UNIQUE,
+          first_name VARCHAR(255),
+          last_name VARCHAR(255),
+          full_name VARCHAR(255),
+          email VARCHAR(255),
+          phone VARCHAR(100),
+          address_line1 TEXT,
+          address_line2 TEXT,
+          city VARCHAR(255),
+          province VARCHAR(255),
+          zip VARCHAR(50),
+          country VARCHAR(100) DEFAULT 'India',
+          created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+        )`,
+        `CREATE TABLE IF NOT EXISTS products (
+          id SERIAL PRIMARY KEY,
+          shopify_product_id VARCHAR(255) UNIQUE,
+          title TEXT NOT NULL,
+          sku VARCHAR(255),
+          cost_price DOUBLE PRECISION DEFAULT 0.0,
+          selling_price DOUBLE PRECISION DEFAULT 0.0,
+          category VARCHAR(255),
+          created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+        )`,
+        `CREATE TABLE IF NOT EXISTS orders (
+          id SERIAL PRIMARY KEY,
+          shopify_order_id VARCHAR(255) UNIQUE,
+          order_number VARCHAR(255) NOT NULL,
+          order_name VARCHAR(255),
+          order_date VARCHAR(50) NOT NULL,
+          customer_id INTEGER REFERENCES customers(id),
+          customer_name VARCHAR(255),
+          customer_email VARCHAR(255),
+          customer_phone VARCHAR(100),
+          shipping_address TEXT,
+          city VARCHAR(255),
+          province VARCHAR(255),
+          zip VARCHAR(50),
+          total_price DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+          subtotal_price DOUBLE PRECISION DEFAULT 0.0,
+          total_discounts DOUBLE PRECISION DEFAULT 0.0,
+          total_tax DOUBLE PRECISION DEFAULT 0.0,
+          currency VARCHAR(10) DEFAULT 'INR',
+          financial_status VARCHAR(50) DEFAULT 'PAID',
+          fulfillment_status VARCHAR(50) DEFAULT 'Delivered',
+          payment_gateway_names TEXT,
+          tracking_number VARCHAR(255),
+          tracking_company VARCHAR(255),
+          cancel_reason TEXT,
+          cancelled_at TIMESTAMPTZ,
+          notes TEXT,
+          source VARCHAR(50) DEFAULT 'manual',
+          is_manual INTEGER DEFAULT 0,
+          manual_override INTEGER DEFAULT 0,
+          raw_data TEXT,
+          created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+        )`,
+        `CREATE TABLE IF NOT EXISTS order_items (
+          id SERIAL PRIMARY KEY,
+          order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+          shopify_line_item_id VARCHAR(255),
+          product_id INTEGER REFERENCES products(id),
+          product_name TEXT NOT NULL,
+          variant_title VARCHAR(255),
+          sku VARCHAR(255),
+          quantity INTEGER NOT NULL DEFAULT 1,
+          price DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+          total_discount DOUBLE PRECISION DEFAULT 0.0,
+          cost_price DOUBLE PRECISION DEFAULT 0.0,
+          created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+        )`,
+        `CREATE TABLE IF NOT EXISTS refunds (
+          id SERIAL PRIMARY KEY,
+          order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+          shopify_refund_id VARCHAR(255) UNIQUE,
+          amount DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+          note TEXT,
+          processed_at TIMESTAMPTZ,
+          created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+        )`,
+        `CREATE TABLE IF NOT EXISTS expenses (
+          id SERIAL PRIMARY KEY,
+          category VARCHAR(100) NOT NULL,
+          description TEXT,
+          amount DOUBLE PRECISION NOT NULL,
+          expense_date VARCHAR(50) NOT NULL,
+          source VARCHAR(50) DEFAULT 'manual',
+          notes TEXT,
+          created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+        )`,
+        `CREATE TABLE IF NOT EXISTS sync_logs (
+          id SERIAL PRIMARY KEY,
+          store_id INTEGER REFERENCES stores(id),
+          status VARCHAR(50) NOT NULL,
+          orders_fetched INTEGER DEFAULT 0,
+          orders_created INTEGER DEFAULT 0,
+          orders_updated INTEGER DEFAULT 0,
+          error_message TEXT,
+          duration_ms INTEGER,
+          sync_type VARCHAR(50) DEFAULT 'manual',
+          created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+        )`,
+        `CREATE TABLE IF NOT EXISTS import_history (
+          id SERIAL PRIMARY KEY,
+          filename VARCHAR(255) NOT NULL,
+          file_type VARCHAR(50) NOT NULL,
+          total_rows INTEGER DEFAULT 0,
+          imported_rows INTEGER DEFAULT 0,
+          skipped_rows INTEGER DEFAULT 0,
+          error_count INTEGER DEFAULT 0,
+          details TEXT,
+          created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+        )`,
+        `CREATE TABLE IF NOT EXISTS application_settings (
+          key VARCHAR(255) PRIMARY KEY,
+          value TEXT,
+          updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+        )`,
+        `CREATE TABLE IF NOT EXISTS generated_reports (
+          id SERIAL PRIMARY KEY,
+          report_type VARCHAR(50) NOT NULL,
+          start_date VARCHAR(50) NOT NULL,
+          end_date VARCHAR(50) NOT NULL,
+          total_orders INTEGER NOT NULL,
+          total_sales DOUBLE PRECISION NOT NULL,
+          total_expenses DOUBLE PRECISION NOT NULL,
+          net_balance DOUBLE PRECISION NOT NULL,
+          message_content TEXT NOT NULL,
+          customization_settings TEXT,
+          generated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+        )`,
+        `CREATE INDEX IF NOT EXISTS idx_orders_date ON orders(order_date)`,
+        `CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(financial_status, fulfillment_status)`,
+        `CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses(expense_date)`,
+        `CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id)`
+      ];
+      for (const stmt of statements) {
+        await sqlClient.query(stmt);
+      }
+      console.log('[Database] Connected to Neon PostgreSQL and verified schema.');
+    })().catch(err => {
+      schemaPromise = null;
+      throw err;
+    });
+  }
+  return schemaPromise;
+}
 
-CREATE TABLE IF NOT EXISTS orders (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  shopify_order_id TEXT UNIQUE,
-  order_number TEXT NOT NULL,
-  order_name TEXT,
-  order_date TEXT NOT NULL,
-  customer_id INTEGER REFERENCES customers(id),
-  customer_name TEXT,
-  customer_email TEXT,
-  customer_phone TEXT,
-  shipping_address TEXT,
-  city TEXT,
-  province TEXT,
-  zip TEXT,
-  total_price REAL NOT NULL DEFAULT 0.0,
-  subtotal_price REAL DEFAULT 0.0,
-  total_discounts REAL DEFAULT 0.0,
-  total_tax REAL DEFAULT 0.0,
-  currency TEXT DEFAULT 'INR',
-  financial_status TEXT DEFAULT 'PAID',
-  fulfillment_status TEXT DEFAULT 'Delivered',
-  payment_gateway_names TEXT,
-  tracking_number TEXT,
-  tracking_company TEXT,
-  cancel_reason TEXT,
-  cancelled_at TEXT,
-  notes TEXT,
-  source TEXT DEFAULT 'manual',
-  is_manual INTEGER DEFAULT 0,
-  manual_override INTEGER DEFAULT 0,
-  raw_data TEXT,
-  created_at TEXT DEFAULT (datetime('now')),
-  updated_at TEXT DEFAULT (datetime('now'))
-);
+function makeQueryInterface(executor) {
+  return {
+    async all(sql, ...params) {
+      await ensureSchema();
+      const pgSql = toPgParams(sql);
+      const res = await executor.query(pgSql, params);
+      return Array.isArray(res) ? res : res.rows;
+    },
+    async get(sql, ...params) {
+      await ensureSchema();
+      const pgSql = toPgParams(sql);
+      const res = await executor.query(pgSql, params);
+      const rows = Array.isArray(res) ? res : res.rows;
+      return rows[0] || null;
+    },
+    async run(sql, ...params) {
+      await ensureSchema();
+      const pgSql = toPgParams(sql);
+      const res = await executor.query(pgSql, params);
+      const rows = Array.isArray(res) ? res : res.rows;
+      const rowCount = Array.isArray(res) ? res.length : (res.rowCount ?? 0);
+      return {
+        lastInsertRowid: rows?.[0]?.id ?? null,
+        rowCount
+      };
+    }
+  };
+}
 
-CREATE TABLE IF NOT EXISTS order_items (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
-  shopify_line_item_id TEXT,
-  product_id INTEGER REFERENCES products(id),
-  product_name TEXT NOT NULL,
-  variant_title TEXT,
-  sku TEXT,
-  quantity INTEGER NOT NULL DEFAULT 1,
-  price REAL NOT NULL DEFAULT 0.0,
-  total_discount REAL DEFAULT 0.0,
-  cost_price REAL DEFAULT 0.0,
-  created_at TEXT DEFAULT (datetime('now'))
-);
+const httpInterface = makeQueryInterface({
+  query: (text, params) => {
+    assertConfigured();
+    return sqlClient.query(text, params);
+  }
+});
 
-CREATE TABLE IF NOT EXISTS refunds (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
-  shopify_refund_id TEXT UNIQUE,
-  amount REAL NOT NULL DEFAULT 0.0,
-  note TEXT,
-  processed_at TEXT,
-  created_at TEXT DEFAULT (datetime('now'))
-);
-
-CREATE TABLE IF NOT EXISTS expenses (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  category TEXT NOT NULL,
-  description TEXT,
-  amount REAL NOT NULL,
-  expense_date TEXT NOT NULL,
-  source TEXT DEFAULT 'manual',
-  notes TEXT,
-  created_at TEXT DEFAULT (datetime('now')),
-  updated_at TEXT DEFAULT (datetime('now'))
-);
-
-CREATE TABLE IF NOT EXISTS sync_logs (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  store_id INTEGER REFERENCES stores(id),
-  status TEXT NOT NULL,
-  orders_fetched INTEGER DEFAULT 0,
-  orders_created INTEGER DEFAULT 0,
-  orders_updated INTEGER DEFAULT 0,
-  error_message TEXT,
-  duration_ms INTEGER,
-  sync_type TEXT DEFAULT 'manual',
-  created_at TEXT DEFAULT (datetime('now'))
-);
-
-CREATE TABLE IF NOT EXISTS import_history (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  filename TEXT NOT NULL,
-  file_type TEXT NOT NULL,
-  total_rows INTEGER DEFAULT 0,
-  imported_rows INTEGER DEFAULT 0,
-  skipped_rows INTEGER DEFAULT 0,
-  error_count INTEGER DEFAULT 0,
-  details TEXT,
-  created_at TEXT DEFAULT (datetime('now'))
-);
-
-CREATE TABLE IF NOT EXISTS application_settings (
-  key TEXT PRIMARY KEY,
-  value TEXT,
-  updated_at TEXT DEFAULT (datetime('now'))
-);
-
-CREATE TABLE IF NOT EXISTS generated_reports (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  report_type TEXT NOT NULL,
-  start_date TEXT NOT NULL,
-  end_date TEXT NOT NULL,
-  total_orders INTEGER DEFAULT 0,
-  total_sales REAL DEFAULT 0.0,
-  total_expenses REAL DEFAULT 0.0,
-  net_balance REAL DEFAULT 0.0,
-  message_content TEXT NOT NULL,
-  customization_settings TEXT,
-  generated_at TEXT DEFAULT (datetime('now'))
-);
-
--- Performance & Query Indexes
-CREATE INDEX IF NOT EXISTS idx_orders_date ON orders(order_date);
-CREATE INDEX IF NOT EXISTS idx_orders_number ON orders(order_number);
-CREATE INDEX IF NOT EXISTS idx_orders_shopify_id ON orders(shopify_order_id);
-CREATE INDEX IF NOT EXISTS idx_orders_financial_status ON orders(financial_status);
-CREATE INDEX IF NOT EXISTS idx_orders_fulfillment_status ON orders(fulfillment_status);
-CREATE INDEX IF NOT EXISTS idx_order_items_order_id ON order_items(order_id);
-CREATE INDEX IF NOT EXISTS idx_order_items_product_name ON order_items(product_name);
-CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses(expense_date);
-CREATE INDEX IF NOT EXISTS idx_expenses_category ON expenses(category);
-CREATE INDEX IF NOT EXISTS idx_generated_reports_date ON generated_reports(start_date, end_date);
-`);
-
-console.log('[Database] Schema initialized with all 10 tables and indexes.');
+const db = {
+  ...httpInterface,
+  async exec(sql) {
+    await ensureSchema();
+    assertConfigured();
+    return sqlClient.query(sql);
+  },
+  async transaction(fn) {
+    await ensureSchema();
+    assertConfigured();
+    const client = await pool.connect();
+    const tx = makeQueryInterface(client);
+    try {
+      await client.query('BEGIN');
+      const result = await fn(tx);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+};
 
 export default db;
-export { dbPath };

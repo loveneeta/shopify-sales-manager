@@ -250,7 +250,7 @@ export function previewFile(filePath) {
 /**
  * Execute import of Excel or CSV file
  */
-export function executeImport(filePath, mappingOverride = {}, duplicateStrategy = 'skip') {
+export async function executeImport(filePath, mappingOverride = {}, duplicateStrategy = 'skip') {
   const wb = xlsx.readFile(filePath, { cellDates: true });
   const sheetName = wb.SheetNames.includes('Sheet1') ? 'Sheet1' : wb.SheetNames[0];
   const ws = wb.Sheets[sheetName];
@@ -278,20 +278,21 @@ export function executeImport(filePath, mappingOverride = {}, duplicateStrategy 
   const detected = detectColumnMapping(headers);
   const mapping = { ...detected, ...mappingOverride };
 
-  const insertCustomerStmt = db.prepare(`
+  const insertCustomerSql = `
     INSERT INTO customers (full_name, email, phone, address_line1, city, province, zip, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
-  `);
+    VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+    RETURNING id
+  `;
 
-  const findCustomerStmt = db.prepare(`
+  const findCustomerSql = `
     SELECT id FROM customers WHERE (phone = ? AND phone != '') OR (email = ? AND email != '') OR (full_name = ? AND full_name != '') LIMIT 1
-  `);
+  `;
 
-  const findOrderStmt = db.prepare(`
+  const findOrderSql = `
     SELECT id, source, is_manual, manual_override FROM orders WHERE order_number = ? LIMIT 1
-  `);
+  `;
 
-  const insertOrderStmt = db.prepare(`
+  const insertOrderSql = `
     INSERT INTO orders (
       order_number, order_name, order_date, customer_id, customer_name, customer_email, customer_phone,
       shipping_address, city, province, zip, total_price, subtotal_price, total_discounts, total_tax,
@@ -299,225 +300,215 @@ export function executeImport(filePath, mappingOverride = {}, duplicateStrategy 
     ) VALUES (
       ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?, ?, ?, ?,
-      'INR', ?, ?, ?, ?, 'excel_import', 0, datetime('now'), datetime('now')
+      'INR', ?, ?, ?, ?, 'excel_import', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
     )
-  `);
+    RETURNING id
+  `;
 
-  const updateOrderStmt = db.prepare(`
+  const updateOrderSql = `
     UPDATE orders SET
       order_date = ?, customer_id = ?, customer_name = ?, customer_email = ?, customer_phone = ?,
       shipping_address = ?, city = ?, province = ?, zip = ?, total_price = ?, subtotal_price = ?,
-      financial_status = ?, fulfillment_status = ?, tracking_number = ?, notes = ?, updated_at = datetime('now')
+      financial_status = ?, fulfillment_status = ?, tracking_number = ?, notes = ?, updated_at = CURRENT_TIMESTAMP
     WHERE id = ?
-  `);
+  `;
 
-  const deleteItemsStmt = db.prepare(`DELETE FROM order_items WHERE order_id = ?`);
+  const deleteItemsSql = `DELETE FROM order_items WHERE order_id = ?`;
 
-  const insertItemStmt = db.prepare(`
+  const insertItemSql = `
     INSERT INTO order_items (order_id, product_name, quantity, price, created_at)
-    VALUES (?, ?, ?, ?, datetime('now'))
-  `);
-
-  const insertProductStmt = db.prepare(`
-    INSERT OR IGNORE INTO products (title, selling_price, created_at, updated_at)
-    VALUES (?, ?, datetime('now'), datetime('now'))
-  `);
+    VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+  `;
 
   let importedRows = 0;
   let skippedRows = 0;
   let errorCount = 0;
   const errors = [];
 
-  // Begin transaction
-  db.exec('BEGIN TRANSACTION;');
-
   try {
-    for (let r = headerRowIndex + 1; r < rawRows.length; r++) {
-      const row = rawRows[r];
-      if (!row || row.every(c => c === null || c === undefined || c === '')) continue;
+    await db.transaction(async (tx) => {
+      for (let r = headerRowIndex + 1; r < rawRows.length; r++) {
+        const row = rawRows[r];
+        if (!row || row.every(c => c === null || c === undefined || c === '')) continue;
 
-      const rowMap = {};
-      headers.forEach((h, idx) => {
-        if (h) rowMap[h] = row[idx];
-      });
+        const rowMap = {};
+        headers.forEach((h, idx) => {
+          if (h) rowMap[h] = row[idx];
+        });
 
-      const rawOrderNo = rowMap[mapping.orderNumber];
-      if (rawOrderNo === null || rawOrderNo === undefined || String(rawOrderNo).trim() === '') {
-        continue; // skip blank / summary rows
-      }
-
-      const orderNumber = String(rawOrderNo).replace(/^[#\s]+/, '').trim();
-      const orderName = `#${orderNumber}`;
-
-      // Check existing order
-      const existing = findOrderStmt.get(orderNumber);
-      if (existing) {
-        if (duplicateStrategy === 'skip') {
-          skippedRows++;
+        const rawOrderNo = rowMap[mapping.orderNumber];
+        if (rawOrderNo === null || rawOrderNo === undefined || String(rawOrderNo).trim() === '') {
           continue;
         }
-        // If from Shopify and manual_override is 0, protect Shopify data!
-        if (existing.source === 'shopify' && existing.manual_override === 0) {
-          skippedRows++;
-          continue;
+
+        const orderNumber = String(rawOrderNo).replace(/^[#\s]+/, '').trim();
+        const orderName = `#${orderNumber}`;
+
+        const existing = await tx.get(findOrderSql, orderNumber);
+        if (existing) {
+          if (duplicateStrategy === 'skip') {
+            skippedRows++;
+            continue;
+          }
+          if (existing.source === 'shopify' && existing.manual_override === 0) {
+            skippedRows++;
+            continue;
+          }
         }
-      }
 
-      // Parse fields
-      const dateVal = parseDate(rowMap[mapping.date]);
-      const custName = rowMap[mapping.customerName] ? String(rowMap[mapping.customerName]).trim() : '';
-      const contactInfo = parseContact(rowMap[mapping.contact]);
-      const addrInfo = parseAddress(rowMap[mapping.address]);
-      const totalAmount = cleanPrice(rowMap[mapping.price]);
-      const rawPayStat = rowMap[mapping.paymentStatus] ? String(rowMap[mapping.paymentStatus]).toUpperCase().trim() : 'PAID';
-      const financialStatus = rawPayStat.includes('COD') ? 'COD' : 'PAID';
-      
-      let rawFulfill = rowMap[mapping.status] ? String(rowMap[mapping.status]).trim() : 'Delivered';
-      let fulfillmentStatus = 'Delivered';
-      let notes = '';
+        const dateVal = parseDate(rowMap[mapping.date]);
+        const custName = rowMap[mapping.customerName] ? String(rowMap[mapping.customerName]).trim() : '';
+        const contactInfo = parseContact(rowMap[mapping.contact]);
+        const addrInfo = parseAddress(rowMap[mapping.address]);
+        const totalAmount = cleanPrice(rowMap[mapping.price]);
+        const rawPayStat = rowMap[mapping.paymentStatus] ? String(rowMap[mapping.paymentStatus]).toUpperCase().trim() : 'PAID';
+        const financialStatus = rawPayStat.includes('COD') ? 'COD' : 'PAID';
 
-      if (rawFulfill.toLowerCase().includes('in transit')) {
-        fulfillmentStatus = 'In Transit';
-      } else if (rawFulfill.toLowerCase().includes('pending')) {
-        fulfillmentStatus = 'Pending';
-      } else if (rawFulfill.toLowerCase().includes('rto')) {
-        fulfillmentStatus = 'RTO';
-      } else if (rawFulfill.toLowerCase().includes('cancel')) {
-        fulfillmentStatus = 'Cancelled';
-      } else if (rawFulfill.toLowerCase().includes('delivered')) {
-        fulfillmentStatus = 'Delivered';
-      } else {
-        fulfillmentStatus = rawFulfill || 'Delivered';
-      }
+        let rawFulfill = rowMap[mapping.status] ? String(rowMap[mapping.status]).trim() : 'Delivered';
+        let fulfillmentStatus = 'Delivered';
+        let notes = '';
 
-      // Notes in extra columns if any
-      const colL = row[12];
-      const colM = row[13];
-      if (colL && typeof colL === 'string' && colL.length > 3) notes = colL.trim();
-      if (colM && typeof colM === 'string' && colM.length > 3) notes += (notes ? ' | ' : '') + colM.trim();
+        if (rawFulfill.toLowerCase().includes('in transit')) {
+          fulfillmentStatus = 'In Transit';
+        } else if (rawFulfill.toLowerCase().includes('pending')) {
+          fulfillmentStatus = 'Pending';
+        } else if (rawFulfill.toLowerCase().includes('rto')) {
+          fulfillmentStatus = 'RTO';
+        } else if (rawFulfill.toLowerCase().includes('cancel')) {
+          fulfillmentStatus = 'Cancelled';
+        } else if (rawFulfill.toLowerCase().includes('delivered')) {
+          fulfillmentStatus = 'Delivered';
+        } else {
+          fulfillmentStatus = rawFulfill || 'Delivered';
+        }
 
-      const trackingNumber = rowMap[mapping.tracking] ? String(rowMap[mapping.tracking]).trim() : '';
+        const colL = row[12];
+        const colM = row[13];
+        if (colL && typeof colL === 'string' && colL.length > 3) notes = colL.trim();
+        if (colM && typeof colM === 'string' && colM.length > 3) notes += (notes ? ' | ' : '') + colM.trim();
 
-      // Find or insert customer
-      let customerId = null;
-      const existingCust = findCustomerStmt.get(contactInfo.phone, contactInfo.email, custName);
-      if (existingCust) {
-        customerId = existingCust.id;
-      } else {
-        const custRes = insertCustomerStmt.run(
-          custName, contactInfo.email, contactInfo.phone,
-          addrInfo.fullAddress, addrInfo.city, addrInfo.province, addrInfo.zip
-        );
-        customerId = custRes.lastInsertRowid;
-      }
+        const trackingNumber = rowMap[mapping.tracking] ? String(rowMap[mapping.tracking]).trim() : '';
 
-      let orderId = null;
-      if (existing && duplicateStrategy === 'update') {
-        updateOrderStmt.run(
-          dateVal, customerId, custName, contactInfo.email, contactInfo.phone,
-          addrInfo.fullAddress, addrInfo.city, addrInfo.province, addrInfo.zip,
-          totalAmount, totalAmount, financialStatus, fulfillmentStatus, trackingNumber, notes, existing.id
-        );
-        orderId = existing.id;
-        deleteItemsStmt.run(orderId);
-      } else {
-        const orderRes = insertOrderStmt.run(
-          orderNumber, orderName, dateVal, customerId, custName, contactInfo.email, contactInfo.phone,
-          addrInfo.fullAddress, addrInfo.city, addrInfo.province, addrInfo.zip,
-          totalAmount, totalAmount, 0, 0, financialStatus, fulfillmentStatus, trackingNumber, notes
-        );
-        orderId = orderRes.lastInsertRowid;
-      }
+        let customerId = null;
+        const existingCust = await tx.get(findCustomerSql, contactInfo.phone, contactInfo.email, custName);
+        if (existingCust) {
+          customerId = existingCust.id;
+        } else {
+          const custRes = await tx.run(
+            insertCustomerSql,
+            custName, contactInfo.email, contactInfo.phone,
+            addrInfo.fullAddress, addrInfo.city, addrInfo.province, addrInfo.zip
+          );
+          customerId = custRes.lastInsertRowid;
+        }
 
-      // Parse product(s) and quantities with smart variant combining
-      const rawProduct = rowMap[mapping.product];
-      const rawQty = rowMap[mapping.qty];
-      const totalQty = parseInt(rawQty) || 1;
+        let orderId = null;
+        if (existing && duplicateStrategy === 'update') {
+          await tx.run(
+            updateOrderSql,
+            dateVal, customerId, custName, contactInfo.email, contactInfo.phone,
+            addrInfo.fullAddress, addrInfo.city, addrInfo.province, addrInfo.zip,
+            totalAmount, totalAmount, financialStatus, fulfillmentStatus, trackingNumber, notes, existing.id
+          );
+          orderId = existing.id;
+          await tx.run(deleteItemsSql, orderId);
+        } else {
+          const orderRes = await tx.run(
+            insertOrderSql,
+            orderNumber, orderName, dateVal, customerId, custName, contactInfo.email, contactInfo.phone,
+            addrInfo.fullAddress, addrInfo.city, addrInfo.province, addrInfo.zip,
+            totalAmount, totalAmount, 0, 0, financialStatus, fulfillmentStatus, trackingNumber, notes
+          );
+          orderId = orderRes.lastInsertRowid;
+        }
 
-      if (rawProduct) {
-        const variantsSet = new Set(['s', 'm', 'l', 'xl', 'xxl', 'red', 'yellow', 'blue', 'green', 'black', 'white', 'brown', 'dark brown']);
-        const rawLines = String(rawProduct).split('\n').map(p => p.trim()).filter(Boolean);
-        const resolvedItems = [];
-        let baseProd = null;
+        const rawProduct = rowMap[mapping.product];
+        const rawQty = rowMap[mapping.qty];
+        const totalQty = parseInt(rawQty) || 1;
 
-        for (const line of rawLines) {
-          const isVariant = variantsSet.has(line.toLowerCase()) || (line.length <= 2 && /^[a-zA-Z]+$/.test(line));
-          if (isVariant && baseProd) {
-            if (resolvedItems.length > 0 && resolvedItems[resolvedItems.length - 1] === baseProd) {
-              resolvedItems[resolvedItems.length - 1] = `${baseProd} (${line.toUpperCase()})`;
+        if (rawProduct) {
+          const variantsSet = new Set(['s', 'm', 'l', 'xl', 'xxl', 'red', 'yellow', 'blue', 'green', 'black', 'white', 'brown', 'dark brown']);
+          const rawLines = String(rawProduct).split('\n').map(p => p.trim()).filter(Boolean);
+          const resolvedItems = [];
+          let baseProd = null;
+
+          for (const line of rawLines) {
+            const isVariant = variantsSet.has(line.toLowerCase()) || (line.length <= 2 && /^[a-zA-Z]+$/.test(line));
+            if (isVariant && baseProd) {
+              if (resolvedItems.length > 0 && resolvedItems[resolvedItems.length - 1] === baseProd) {
+                resolvedItems[resolvedItems.length - 1] = `${baseProd} (${line.toUpperCase()})`;
+              } else {
+                resolvedItems.push(`${baseProd} (${line.toUpperCase()})`);
+              }
             } else {
-              resolvedItems.push(`${baseProd} (${line.toUpperCase()})`);
-            }
-          } else {
-            baseProd = line;
-            resolvedItems.push(line);
-          }
-        }
-
-        const numItems = resolvedItems.length || 1;
-        const itemQty = Math.max(1, Math.round(totalQty / numItems));
-        const itemPrice = totalAmount / numItems;
-
-        for (const pName of resolvedItems) {
-          insertItemStmt.run(orderId, pName, itemQty, itemPrice);
-          insertProductStmt.run(pName, itemPrice / itemQty);
-        }
-      } else {
-        insertItemStmt.run(orderId, 'Item', totalQty, totalAmount);
-      }
-
-      importedRows++;
-    }
-
-    // Check if side summary expenses exist in rows 3-10 (e.g. Meta Ads, Delhivery)
-    // In Daily Sales Tracker.xlsx:
-    // Row 4: META ADS 271176
-    // Row 4 & 5: DELHIVERY 101363, 47985
-    for (let r = 0; r < Math.min(15, rawRows.length); r++) {
-      const row = rawRows[r];
-      if (Array.isArray(row)) {
-        for (let c = 12; c < row.length; c++) {
-          const val = row[c];
-          if (val === 'META ADS') {
-            const amount = cleanPrice(row[c + 1]);
-            if (amount > 0) {
-              const existingExp = db.prepare('SELECT id FROM expenses WHERE category = ? AND amount = ?').get('Meta Ads', amount);
-              if (!existingExp) {
-                db.prepare(`
-                  INSERT INTO expenses (category, description, amount, expense_date, source, notes, created_at, updated_at)
-                  VALUES ('Meta Ads', 'Meta Ads historical campaign spend from tracker', ?, '2026-05-21', 'excel_import', 'Imported from Daily Sales Tracker summary', datetime('now'), datetime('now'))
-                `).run(amount);
-              }
-            }
-          } else if (val === 'DELHIVERY') {
-            const amount = cleanPrice(row[c + 7] || row[c + 1]);
-            if (amount > 0) {
-              const existingExp = db.prepare('SELECT id FROM expenses WHERE category = ? AND amount = ?').get('Delhivery / Shipping', amount);
-              if (!existingExp) {
-                db.prepare(`
-                  INSERT INTO expenses (category, description, amount, expense_date, source, notes, created_at, updated_at)
-                  VALUES ('Delhivery / Shipping', 'Delhivery logistics spend from tracker', ?, '2026-05-21', 'excel_import', 'Imported from Daily Sales Tracker summary', datetime('now'), datetime('now'))
-                `).run(amount);
-              }
+              baseProd = line;
+              resolvedItems.push(line);
             }
           }
+
+          const numItems = resolvedItems.length || 1;
+          const itemQty = Math.max(1, Math.round(totalQty / numItems));
+          const itemPrice = totalAmount / numItems;
+
+          for (const pName of resolvedItems) {
+            await tx.run(insertItemSql, orderId, pName, itemQty, itemPrice);
+            const existingProd = await tx.get('SELECT id FROM products WHERE title = ? LIMIT 1', pName);
+            if (!existingProd) {
+              await tx.run(
+                'INSERT INTO products (title, selling_price, created_at, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)',
+                pName, itemPrice / itemQty
+              );
+            }
+          }
+        } else {
+          await tx.run(insertItemSql, orderId, 'Item', totalQty, totalAmount);
+        }
+
+        importedRows++;
+      }
+
+      for (let r = 0; r < Math.min(15, rawRows.length); r++) {
+        const row = rawRows[r];
+        if (Array.isArray(row)) {
+          for (let c = 12; c < row.length; c++) {
+            const val = row[c];
+            if (val === 'META ADS') {
+              const amount = cleanPrice(row[c + 1]);
+              if (amount > 0) {
+                const existingExp = await tx.get('SELECT id FROM expenses WHERE category = ? AND amount = ?', 'Meta Ads', amount);
+                if (!existingExp) {
+                  await tx.run(`
+                    INSERT INTO expenses (category, description, amount, expense_date, source, notes, created_at, updated_at)
+                    VALUES ('Meta Ads', 'Meta Ads historical campaign spend from tracker', ?, '2026-05-21', 'excel_import', 'Imported from Daily Sales Tracker summary', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                  `, amount);
+                }
+              }
+            } else if (val === 'DELHIVERY') {
+              const amount = cleanPrice(row[c + 7] || row[c + 1]);
+              if (amount > 0) {
+                const existingExp = await tx.get('SELECT id FROM expenses WHERE category = ? AND amount = ?', 'Delhivery / Shipping', amount);
+                if (!existingExp) {
+                  await tx.run(`
+                    INSERT INTO expenses (category, description, amount, expense_date, source, notes, created_at, updated_at)
+                    VALUES ('Delhivery / Shipping', 'Delhivery logistics spend from tracker', ?, '2026-05-21', 'excel_import', 'Imported from Daily Sales Tracker summary', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                  `, amount);
+                }
+              }
+            }
+          }
         }
       }
-    }
-
-    db.exec('COMMIT;');
+    });
   } catch (err) {
-    db.exec('ROLLBACK;');
     errorCount++;
     errors.push(err.message);
     throw err;
   }
 
-  // Record in import history
-  db.prepare(`
+  await db.run(`
     INSERT INTO import_history (filename, file_type, total_rows, imported_rows, skipped_rows, error_count, details, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
-  `).run(
+    VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+  `,
     filePath.split(/[/\\]/).pop(),
     filePath.endsWith('.csv') ? 'CSV' : 'XLSX',
     importedRows + skippedRows,

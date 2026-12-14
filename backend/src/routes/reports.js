@@ -5,8 +5,7 @@ import {
   calculateDailyReport,
   generateWhatsAppMessage,
   saveReportHistory,
-  calculateMonthlyReport,
-  formatINR
+  calculateMonthlyReport
 } from '../services/reportGenerator.js';
 
 const router = express.Router();
@@ -15,7 +14,7 @@ const router = express.Router();
  * POST /api/reports/generate
  * Generates Daily, 2-Day, Weekly, Monthly, or Custom Report with WhatsApp text
  */
-router.post('/generate', (req, res) => {
+router.post('/generate', async (req, res) => {
   try {
     const {
       reportType = 'last2days',
@@ -30,12 +29,12 @@ router.post('/generate', (req, res) => {
       return res.status(400).json({ success: false, error: 'Start date and end date are required.' });
     }
 
-    const reportData = calculateDailyReport(startDate, endDate);
+    const reportData = await calculateDailyReport(startDate, endDate);
     const messageText = generateWhatsAppMessage(reportData, customSettings, format, reportType);
 
     let historyId = null;
     if (saveToHistory) {
-      historyId = saveReportHistory({
+      historyId = await saveReportHistory({
         reportType,
         startDate,
         endDate,
@@ -64,13 +63,13 @@ router.post('/generate', (req, res) => {
  * GET /api/reports/history
  * List previously generated reports
  */
-router.get('/history', (req, res) => {
+router.get('/history', async (req, res) => {
   try {
-    const history = db.prepare(`
+    const history = await db.all(`
       SELECT * FROM generated_reports
       ORDER BY id DESC
       LIMIT 50
-    `).all();
+    `);
 
     res.json({ success: true, history });
   } catch (err) {
@@ -82,9 +81,9 @@ router.get('/history', (req, res) => {
 /**
  * GET /api/reports/history/:id
  */
-router.get('/history/:id', (req, res) => {
+router.get('/history/:id', async (req, res) => {
   try {
-    const report = db.prepare('SELECT * FROM generated_reports WHERE id = ?').get(req.params.id);
+    const report = await db.get('SELECT * FROM generated_reports WHERE id = ?', req.params.id);
     if (!report) {
       return res.status(404).json({ success: false, error: 'Report not found' });
     }
@@ -98,9 +97,9 @@ router.get('/history/:id', (req, res) => {
 /**
  * DELETE /api/reports/history/:id
  */
-router.delete('/history/:id', (req, res) => {
+router.delete('/history/:id', async (req, res) => {
   try {
-    db.prepare('DELETE FROM generated_reports WHERE id = ?').run(req.params.id);
+    await db.run('DELETE FROM generated_reports WHERE id = ?', req.params.id);
     res.json({ success: true, message: 'Report removed from history' });
   } catch (err) {
     console.error('[Report History Delete] Error:', err);
@@ -112,10 +111,10 @@ router.delete('/history/:id', (req, res) => {
  * GET /api/reports/monthly
  * Full monthly breakdown with highest/lowest sales days and average daily sales
  */
-router.get('/monthly', (req, res) => {
+router.get('/monthly', async (req, res) => {
   try {
     const month = req.query.month || new Date().toISOString().slice(0, 7);
-    const data = calculateMonthlyReport(month);
+    const data = await calculateMonthlyReport(month);
     res.json({ success: true, ...data });
   } catch (err) {
     console.error('[Monthly Report] Error:', err);
@@ -127,11 +126,11 @@ router.get('/monthly', (req, res) => {
  * GET /api/reports/monthly/export
  * Download monthly consolidated report in Excel or CSV
  */
-router.get('/monthly/export', (req, res) => {
+router.get('/monthly/export', async (req, res) => {
   try {
     const month = req.query.month || new Date().toISOString().slice(0, 7);
     const format = req.query.format === 'csv' ? 'csv' : 'xlsx';
-    const data = calculateMonthlyReport(month);
+    const data = await calculateMonthlyReport(month);
 
     const rows = data.dailyList.map(d => ({
       'Date': d.date,
@@ -151,7 +150,6 @@ router.get('/monthly/export', (req, res) => {
       'Operating Balance (INR)': d.netBalance
     }));
 
-    // Summary row
     rows.push({
       'Date': 'TOTAL MONTHLY CONSOLIDATED',
       'Valid Orders': data.consolidated.totalOrders,

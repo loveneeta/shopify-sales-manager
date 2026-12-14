@@ -127,9 +127,9 @@ export async function syncShopifyOrders({ storeId = null, fullSync = false, limi
   // Find store config
   let store;
   if (storeId) {
-    store = db.prepare('SELECT * FROM stores WHERE id = ?').get(storeId);
+    store = await db.get('SELECT * FROM stores WHERE id = ?', storeId);
   } else {
-    store = db.prepare('SELECT * FROM stores WHERE is_active = 1 ORDER BY id DESC LIMIT 1').get();
+    store = await db.get('SELECT * FROM stores WHERE is_active = 1 ORDER BY id DESC LIMIT 1');
   }
 
   // Fallback to process.env if not in DB
@@ -278,23 +278,24 @@ export async function syncShopifyOrders({ storeId = null, fullSync = false, limi
   let syncStatus = 'success';
   let errorMessage = null;
 
-  const insertCustStmt = db.prepare(`
+  const insertCustSql = `
     INSERT INTO customers (shopify_customer_id, first_name, last_name, full_name, email, phone, address_line1, address_line2, city, province, zip, country, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
-  `);
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+    RETURNING id
+  `;
 
-  const updateCustStmt = db.prepare(`
+  const updateCustSql = `
     UPDATE customers SET
       first_name = ?, last_name = ?, full_name = ?, email = ?, phone = ?,
-      address_line1 = ?, address_line2 = ?, city = ?, province = ?, zip = ?, country = ?, updated_at = datetime('now')
+      address_line1 = ?, address_line2 = ?, city = ?, province = ?, zip = ?, country = ?, updated_at = CURRENT_TIMESTAMP
     WHERE shopify_customer_id = ?
-  `);
+  `;
 
-  const findCustStmt = db.prepare(`SELECT id FROM customers WHERE shopify_customer_id = ? LIMIT 1`);
+  const findCustSql = `SELECT id FROM customers WHERE shopify_customer_id = ? LIMIT 1`;
 
-  const findOrderStmt = db.prepare(`SELECT id, is_manual, manual_override FROM orders WHERE shopify_order_id = ? OR order_number = ? LIMIT 1`);
+  const findOrderSql = `SELECT id, is_manual, manual_override FROM orders WHERE shopify_order_id = ? OR order_number = ? LIMIT 1`;
 
-  const insertOrderStmt = db.prepare(`
+  const insertOrderSql = `
     INSERT INTO orders (
       shopify_order_id, order_number, order_name, order_date, customer_id, customer_name, customer_email, customer_phone,
       shipping_address, city, province, zip, total_price, subtotal_price, total_discounts, total_tax,
@@ -304,29 +305,31 @@ export async function syncShopifyOrders({ storeId = null, fullSync = false, limi
       ?, ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?, ?,
-      ?, ?, ?, 'shopify', 0, ?, datetime('now'), datetime('now')
+      ?, ?, ?, 'shopify', 0, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
     )
-  `);
+    RETURNING id
+  `;
 
-  const updateOrderStmt = db.prepare(`
+  const updateOrderSql = `
     UPDATE orders SET
       shopify_order_id = ?, order_name = ?, order_date = ?, customer_id = ?, customer_name = ?, customer_email = ?, customer_phone = ?,
       shipping_address = ?, city = ?, province = ?, zip = ?, total_price = ?, subtotal_price = ?, total_discounts = ?, total_tax = ?,
       currency = ?, financial_status = ?, fulfillment_status = ?, payment_gateway_names = ?, tracking_number = ?, tracking_company = ?,
-      cancel_reason = ?, cancelled_at = ?, notes = ?, raw_data = ?, updated_at = datetime('now')
+      cancel_reason = ?, cancelled_at = ?, notes = ?, raw_data = ?, updated_at = CURRENT_TIMESTAMP
     WHERE id = ?
-  `);
+  `;
 
-  const deleteItemsStmt = db.prepare(`DELETE FROM order_items WHERE order_id = ?`);
-  const insertItemStmt = db.prepare(`
+  const deleteItemsSql = `DELETE FROM order_items WHERE order_id = ?`;
+  const insertItemSql = `
     INSERT INTO order_items (order_id, shopify_line_item_id, product_name, variant_title, sku, quantity, price, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
-  `);
+    VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+  `;
 
-  const insertRefundStmt = db.prepare(`
-    INSERT OR IGNORE INTO refunds (order_id, shopify_refund_id, amount, note, processed_at, created_at)
-    VALUES (?, ?, ?, ?, ?, datetime('now'))
-  `);
+  const insertRefundSql = `
+    INSERT INTO refunds (order_id, shopify_refund_id, amount, note, processed_at, created_at)
+    VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+    ON CONFLICT (shopify_refund_id) DO NOTHING
+  `;
 
   try {
     while (hasNextPage) {
@@ -346,15 +349,13 @@ export async function syncShopifyOrders({ storeId = null, fullSync = false, limi
       const edges = ordersData.edges;
       ordersFetched += edges.length;
 
-      db.exec('BEGIN TRANSACTION;');
-      try {
+      await db.transaction(async (tx) => {
         for (const edge of edges) {
           const node = edge.node;
           const shopifyOrderId = node.id;
           const orderName = node.name || '';
           const orderNumber = orderName.replace(/^[#\s]+/, '') || shopifyOrderId.split('/').pop();
 
-          // Financial & fulfillment statuses
           let finStatus = (node.displayFinancialStatus || 'PAID').toUpperCase();
           if (node.paymentGatewayNames && node.paymentGatewayNames.some(g => g.toLowerCase().includes('cash on delivery') || g.toLowerCase() === 'cod')) {
             finStatus = 'COD';
@@ -362,7 +363,6 @@ export async function syncShopifyOrders({ storeId = null, fullSync = false, limi
           let fulStatus = node.displayFulfillmentStatus || 'Unfulfilled';
           if (fulStatus === 'FULFILLED') fulStatus = 'Delivered';
 
-          // Tracking info
           let trackingNum = '';
           let trackingComp = '';
           if (node.fulfillments && node.fulfillments.length > 0) {
@@ -375,7 +375,6 @@ export async function syncShopifyOrders({ storeId = null, fullSync = false, limi
             }
           }
 
-          // Customer parsing
           let customerId = null;
           const rawCust = node.customer;
           const shipping = node.shippingAddress || rawCust?.defaultAddress;
@@ -383,20 +382,22 @@ export async function syncShopifyOrders({ storeId = null, fullSync = false, limi
 
           if (rawCust) {
             const custId = rawCust.id;
-            const existingCust = findCustStmt.get(custId);
+            const existingCust = await tx.get(findCustSql, custId);
             const custName = rawCust.displayName || `${rawCust.firstName || ''} ${rawCust.lastName || ''}`.trim() || 'Shopify Customer';
             const custPhone = rawCust.phone || '';
             const custEmail = rawCust.email || '';
 
             if (existingCust) {
               customerId = existingCust.id;
-              updateCustStmt.run(
+              await tx.run(
+                updateCustSql,
                 rawCust.firstName || '', rawCust.lastName || '', custName, custEmail, custPhone,
                 shipping?.address1 || '', shipping?.address2 || '', shipping?.city || '', shipping?.province || '',
                 shipping?.zip || '', shipping?.country || 'India', custId
               );
             } else {
-              const res = insertCustStmt.run(
+              const res = await tx.run(
+                insertCustSql,
                 custId, rawCust.firstName || '', rawCust.lastName || '', custName, custEmail, custPhone,
                 shipping?.address1 || '', shipping?.address2 || '', shipping?.city || '', shipping?.province || '',
                 shipping?.zip || '', shipping?.country || 'India'
@@ -413,18 +414,17 @@ export async function syncShopifyOrders({ storeId = null, fullSync = false, limi
           const orderDate = (node.processedAt || node.createdAt || new Date().toISOString()).slice(0, 10);
           const rawJson = JSON.stringify(node);
 
-          // Check existing order
-          const existingOrder = findOrderStmt.get(shopifyOrderId, orderNumber);
+          const existingOrder = await tx.get(findOrderSql, shopifyOrderId, orderNumber);
           let dbOrderId = null;
 
           if (existingOrder) {
-            // Never overwrite manual edits if manual_override is set!
             if (existingOrder.manual_override === 1) {
               console.log(`[Shopify Sync] Skipping update for order #${orderNumber} due to manual override.`);
               continue;
             }
 
-            updateOrderStmt.run(
+            await tx.run(
+              updateOrderSql,
               shopifyOrderId, orderName, orderDate, customerId,
               rawCust?.displayName || 'Customer', rawCust?.email || '', rawCust?.phone || '',
               fullAddress, shipping?.city || '', shipping?.province || '', shipping?.zip || '',
@@ -434,10 +434,11 @@ export async function syncShopifyOrders({ storeId = null, fullSync = false, limi
               rawJson, existingOrder.id
             );
             dbOrderId = existingOrder.id;
-            deleteItemsStmt.run(dbOrderId);
+            await tx.run(deleteItemsSql, dbOrderId);
             ordersUpdated++;
           } else {
-            const orderRes = insertOrderStmt.run(
+            const orderRes = await tx.run(
+              insertOrderSql,
               shopifyOrderId, orderNumber, orderName, orderDate, customerId,
               rawCust?.displayName || 'Customer', rawCust?.email || '', rawCust?.phone || '',
               fullAddress, shipping?.city || '', shipping?.province || '', shipping?.zip || '',
@@ -450,40 +451,34 @@ export async function syncShopifyOrders({ storeId = null, fullSync = false, limi
             ordersCreated++;
           }
 
-          // Line items
           if (node.lineItems && node.lineItems.edges) {
             for (const itemEdge of node.lineItems.edges) {
               const item = itemEdge.node;
               const itemPrice = parseFloat(item.originalUnitPriceSet?.shopMoney?.amount || item.variant?.price || '0');
-              insertItemStmt.run(
+              await tx.run(
+                insertItemSql,
                 dbOrderId, item.id, item.title, item.variant?.title || '', item.sku || '',
                 item.quantity || 1, itemPrice
               );
             }
           }
 
-          // Refunds
           if (node.refunds && node.refunds.length > 0) {
             for (const ref of node.refunds) {
               const refAmt = parseFloat(ref.totalRefundedSet?.shopMoney?.amount || '0');
-              insertRefundStmt.run(dbOrderId, ref.id, refAmt, ref.note || '', ref.createdAt || '');
+              await tx.run(insertRefundSql, dbOrderId, ref.id, refAmt, ref.note || '', ref.createdAt || null);
             }
           }
         }
-        db.exec('COMMIT;');
-      } catch (innerErr) {
-        db.exec('ROLLBACK;');
-        throw innerErr;
-      }
+      });
 
       hasNextPage = ordersData.pageInfo?.hasNextPage && ordersFetched < limit;
       cursor = ordersData.pageInfo?.endCursor;
     }
 
-    // Update store last_synced_at
     const nowIso = new Date().toISOString();
     if (store?.id) {
-      db.prepare(`UPDATE stores SET last_synced_at = ?, updated_at = datetime('now') WHERE id = ?`).run(nowIso, store.id);
+      await db.run(`UPDATE stores SET last_synced_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, nowIso, store.id);
     }
   } catch (err) {
     syncStatus = 'failed';
@@ -491,11 +486,10 @@ export async function syncShopifyOrders({ storeId = null, fullSync = false, limi
     console.error('[Shopify Sync] Error during sync:', err);
   } finally {
     const durationMs = Date.now() - startTime;
-    // Record in sync logs
-    db.prepare(`
+    await db.run(`
       INSERT INTO sync_logs (store_id, status, orders_fetched, orders_created, orders_updated, error_message, duration_ms, sync_type, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-    `).run(
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+    `,
       store?.id || null, syncStatus, ordersFetched, ordersCreated, ordersUpdated, errorMessage, durationMs, fullSync ? 'initial' : 'manual'
     );
   }

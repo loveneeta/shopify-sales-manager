@@ -1,39 +1,34 @@
 import express from 'express';
-import path from 'path';
-import fs from 'fs';
-import multer from 'multer';
-import db, { dbPath } from '../db/database.js';
+import db from '../db/database.js';
 import { seedExcel } from '../db/seed.js';
 
 const router = express.Router();
 
-const upload = multer({
-  dest: path.resolve(path.dirname(dbPath), 'temp_backups'),
-  limits: { fileSize: 100 * 1024 * 1024 }
-});
-
 /**
  * GET /api/system/stats
  */
-router.get('/stats', (req, res) => {
+router.get('/stats', async (req, res) => {
   try {
-    const ordersCount = db.prepare('SELECT COUNT(*) as count, COALESCE(SUM(total_price), 0.0) as totalSales FROM orders').get();
-    const productsCount = db.prepare('SELECT COUNT(*) as count FROM products').get();
-    const customersCount = db.prepare('SELECT COUNT(*) as count FROM customers').get();
-    const expensesCount = db.prepare('SELECT COUNT(*) as count, COALESCE(SUM(amount), 0.0) as totalExpenses FROM expenses').get();
-    const store = db.prepare('SELECT shop_domain, last_synced_at FROM stores WHERE is_active = 1 LIMIT 1').get();
+    const [ordersCount, productsCount, customersCount, expensesCount, store] = await Promise.all([
+      db.get('SELECT COUNT(*)::int as count, COALESCE(SUM(total_price), 0.0)::float as "totalSales" FROM orders'),
+      db.get('SELECT COUNT(*)::int as count FROM products'),
+      db.get('SELECT COUNT(*)::int as count FROM customers'),
+      db.get('SELECT COUNT(*)::int as count, COALESCE(SUM(amount), 0.0)::float as "totalExpenses" FROM expenses'),
+      db.get('SELECT shop_domain, last_synced_at FROM stores WHERE is_active = 1 LIMIT 1')
+    ]);
 
     res.json({
       success: true,
       stats: {
-        totalOrders: ordersCount.count,
-        totalSales: ordersCount.totalSales,
-        totalProducts: productsCount.count,
-        totalCustomers: customersCount.count,
-        totalExpenses: expensesCount.totalExpenses,
+        totalOrders: ordersCount?.count || 0,
+        totalSales: ordersCount?.totalSales || 0,
+        totalProducts: productsCount?.count || 0,
+        totalCustomers: customersCount?.count || 0,
+        totalExpenses: expensesCount?.totalExpenses || 0,
         connectedStore: store?.shop_domain || null,
         lastSyncedAt: store?.last_synced_at || null,
-        databaseSize: fs.existsSync(dbPath) ? fs.statSync(dbPath).size : 0
+        databaseSize: 0,
+        databaseProvider: 'Neon PostgreSQL'
       }
     });
   } catch (err) {
@@ -44,16 +39,30 @@ router.get('/stats', (req, res) => {
 
 /**
  * GET /api/system/backup
- * Download SQLite database file
+ * Export all cloud database tables as a JSON backup
  */
-router.get('/backup', (req, res) => {
+router.get('/backup', async (req, res) => {
   try {
-    if (!fs.existsSync(dbPath)) {
-      return res.status(404).json({ success: false, error: 'Database file not found' });
-    }
+    const [stores, customers, products, orders, orderItems, expenses, generatedReports] = await Promise.all([
+      db.all('SELECT id, shop_domain, name, currency, timezone, is_active, last_synced_at, auto_sync_interval, created_at FROM stores'),
+      db.all('SELECT * FROM customers'),
+      db.all('SELECT * FROM products'),
+      db.all('SELECT * FROM orders'),
+      db.all('SELECT * FROM order_items'),
+      db.all('SELECT * FROM expenses'),
+      db.all('SELECT * FROM generated_reports')
+    ]);
 
-    const backupName = `shopify_sales_backup_${new Date().toISOString().slice(0, 10)}.sqlite`;
-    res.download(dbPath, backupName);
+    const backup = {
+      exportedAt: new Date().toISOString(),
+      provider: 'neon-postgresql',
+      tables: { stores, customers, products, orders, orderItems, expenses, generatedReports }
+    };
+
+    const backupName = `shopify_sales_backup_${new Date().toISOString().slice(0, 10)}.json`;
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Content-Disposition', `attachment; filename="${backupName}"`);
+    res.send(JSON.stringify(backup, null, 2));
   } catch (err) {
     console.error('[System Backup] Error:', err);
     res.status(500).json({ success: false, error: err.message });
@@ -61,35 +70,12 @@ router.get('/backup', (req, res) => {
 });
 
 /**
- * POST /api/system/restore
- * Restore SQLite database from uploaded file
- */
-router.post('/restore', upload.single('backupFile'), (req, res) => {
-  try {
-    if (!req.file) {
-      return res.status(400).json({ success: false, error: 'No backup file uploaded' });
-    }
-
-    const uploadedPath = req.file.path;
-    // Replace current database file
-    fs.copyFileSync(uploadedPath, dbPath);
-    fs.unlinkSync(uploadedPath);
-
-    res.json({ success: true, message: 'Database restored successfully! Please reload the page.' });
-  } catch (err) {
-    console.error('[System Restore] Error:', err);
-    res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-/**
  * POST /api/system/seed-excel
- * Re-seed from Daily Sales Tracker.xlsx
  */
 router.post('/seed-excel', (req, res) => {
   try {
     const success = seedExcel();
-    res.json({ success, message: success ? 'Seeded successfully from Daily Sales Tracker.xlsx' : 'Seeding failed' });
+    res.json({ success, message: success ? 'Seeded successfully' : 'Seeding disabled' });
   } catch (err) {
     console.error('[System Seed] Error:', err);
     res.status(500).json({ success: false, error: err.message });

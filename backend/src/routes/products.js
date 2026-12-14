@@ -7,7 +7,7 @@ const router = express.Router();
 /**
  * GET /api/products/analytics
  */
-router.get('/analytics', (req, res) => {
+router.get('/analytics', async (req, res) => {
   try {
     const today = new Date().toISOString().slice(0, 10);
     const startDate = req.query.startDate || '2026-05-01';
@@ -15,7 +15,7 @@ router.get('/analytics', (req, res) => {
     const search = req.query.search || '';
     const limit = parseInt(req.query.limit) || 100;
 
-    const products = getProductAnalytics(startDate, endDate, search, limit);
+    const products = await getProductAnalytics(startDate, endDate, search, limit);
     res.json({ success: true, products });
   } catch (err) {
     console.error('[Products Analytics] Error:', err);
@@ -27,17 +27,17 @@ router.get('/analytics', (req, res) => {
  * GET /api/products
  * List all catalog products
  */
-router.get('/', (req, res) => {
+router.get('/', async (req, res) => {
   try {
     const search = req.query.search || '';
     let sql = 'SELECT * FROM products';
     const params = [];
     if (search) {
-      sql += ' WHERE title LIKE ? OR sku LIKE ?';
+      sql += ' WHERE title ILIKE ? OR sku ILIKE ?';
       params.push(`%${search}%`, `%${search}%`);
     }
     sql += ' ORDER BY title ASC LIMIT 200';
-    const products = db.prepare(sql).all(...params);
+    const products = await db.all(sql, ...params);
     res.json({ success: true, products });
   } catch (err) {
     console.error('[Products GET] Error:', err);
@@ -49,21 +49,21 @@ router.get('/', (req, res) => {
  * PUT /api/products/:id/cost
  * Update product cost price for profit calculation
  */
-router.put('/:id/cost', (req, res) => {
+router.put('/:id/cost', async (req, res) => {
   try {
     const { costPrice, sellingPrice } = req.body;
-    const product = db.prepare('SELECT * FROM products WHERE id = ?').get(req.params.id);
+    const product = await db.get('SELECT * FROM products WHERE id = ?', req.params.id);
     if (!product) {
       return res.status(404).json({ success: false, error: 'Product not found' });
     }
 
-    db.prepare(`
+    await db.run(`
       UPDATE products SET
         cost_price = COALESCE(?, cost_price),
         selling_price = COALESCE(?, selling_price),
-        updated_at = datetime('now')
+        updated_at = CURRENT_TIMESTAMP
       WHERE id = ?
-    `).run(
+    `,
       costPrice !== undefined ? parseFloat(costPrice) : null,
       sellingPrice !== undefined ? parseFloat(sellingPrice) : null,
       product.id

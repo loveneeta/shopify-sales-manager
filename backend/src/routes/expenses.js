@@ -8,7 +8,7 @@ const router = express.Router();
  * GET /api/expenses
  * List all expenses with filtering
  */
-router.get('/', (req, res) => {
+router.get('/', async (req, res) => {
   try {
     const { startDate, endDate, category } = req.query;
     let sql = 'SELECT * FROM expenses WHERE 1=1';
@@ -28,14 +28,14 @@ router.get('/', (req, res) => {
     }
 
     sql += ' ORDER BY expense_date DESC, id DESC';
-    const expenses = db.prepare(sql).all(...params);
-
-    // Categories summary
-    const categories = db.prepare(`
-      SELECT category, COALESCE(SUM(amount), 0.0) as total
-      FROM expenses
-      GROUP BY category
-    `).all();
+    const [expenses, categories] = await Promise.all([
+      db.all(sql, ...params),
+      db.all(`
+        SELECT category, COALESCE(SUM(amount), 0.0)::float as total
+        FROM expenses
+        GROUP BY category
+      `)
+    ]);
 
     res.json({ success: true, expenses, categories });
   } catch (err) {
@@ -48,13 +48,13 @@ router.get('/', (req, res) => {
  * GET /api/expenses/profit-summary
  * Get Gross Sales, Net Sales, Costs, and Net Profit
  */
-router.get('/profit-summary', (req, res) => {
+router.get('/profit-summary', async (req, res) => {
   try {
     const today = new Date().toISOString().slice(0, 10);
     const startDate = req.query.startDate || '2026-05-01';
     const endDate = req.query.endDate || today;
 
-    const summary = getExpensesAndProfit(startDate, endDate);
+    const summary = await getExpensesAndProfit(startDate, endDate);
     res.json({ success: true, ...summary });
   } catch (err) {
     console.error('[Expenses Profit Summary] Error:', err);
@@ -66,7 +66,7 @@ router.get('/profit-summary', (req, res) => {
  * POST /api/expenses
  * Add manual expense
  */
-router.post('/', (req, res) => {
+router.post('/', async (req, res) => {
   try {
     const { category, description, amount, expenseDate, notes } = req.body;
 
@@ -74,10 +74,11 @@ router.post('/', (req, res) => {
       return res.status(400).json({ success: false, error: 'Category, amount, and date are required.' });
     }
 
-    const resDb = db.prepare(`
+    const resDb = await db.run(`
       INSERT INTO expenses (category, description, amount, expense_date, notes, source, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, 'manual', datetime('now'), datetime('now'))
-    `).run(
+      VALUES (?, ?, ?, ?, ?, 'manual', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+      RETURNING id
+    `,
       category,
       description || '',
       parseFloat(amount) || 0.0,
@@ -95,29 +96,29 @@ router.post('/', (req, res) => {
 /**
  * PUT /api/expenses/:id
  */
-router.put('/:id', (req, res) => {
+router.put('/:id', async (req, res) => {
   try {
     const { category, description, amount, expenseDate, notes } = req.body;
-    const existing = db.prepare('SELECT id FROM expenses WHERE id = ?').get(req.params.id);
+    const existing = await db.get('SELECT id FROM expenses WHERE id = ?', req.params.id);
     if (!existing) {
       return res.status(404).json({ success: false, error: 'Expense not found' });
     }
 
-    db.prepare(`
+    await db.run(`
       UPDATE expenses SET
         category = COALESCE(?, category),
         description = COALESCE(?, description),
         amount = COALESCE(?, amount),
         expense_date = COALESCE(?, expense_date),
         notes = COALESCE(?, notes),
-        updated_at = datetime('now')
+        updated_at = CURRENT_TIMESTAMP
       WHERE id = ?
-    `).run(
-      category,
-      description,
+    `,
+      category ?? null,
+      description ?? null,
       amount !== undefined ? parseFloat(amount) : null,
-      expenseDate,
-      notes,
+      expenseDate ?? null,
+      notes ?? null,
       existing.id
     );
 
@@ -131,14 +132,14 @@ router.put('/:id', (req, res) => {
 /**
  * DELETE /api/expenses/:id
  */
-router.delete('/:id', (req, res) => {
+router.delete('/:id', async (req, res) => {
   try {
-    const existing = db.prepare('SELECT id FROM expenses WHERE id = ?').get(req.params.id);
+    const existing = await db.get('SELECT id FROM expenses WHERE id = ?', req.params.id);
     if (!existing) {
       return res.status(404).json({ success: false, error: 'Expense not found' });
     }
 
-    db.prepare('DELETE FROM expenses WHERE id = ?').run(existing.id);
+    await db.run('DELETE FROM expenses WHERE id = ?', existing.id);
     res.json({ success: true, message: 'Expense deleted successfully.' });
   } catch (err) {
     console.error('[Expense DELETE] Error:', err);

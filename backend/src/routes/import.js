@@ -72,7 +72,7 @@ router.post('/upload-preview', upload.single('file'), (req, res) => {
  * POST /api/import/execute
  * Execute import with mapping and duplicate handling
  */
-router.post('/execute', (req, res) => {
+router.post('/execute', async (req, res) => {
   try {
     const { filePath, mapping, duplicateStrategy = 'skip' } = req.body;
 
@@ -80,7 +80,7 @@ router.post('/execute', (req, res) => {
       return res.status(400).json({ success: false, error: 'File path invalid or file does not exist.' });
     }
 
-    const result = executeImport(filePath, mapping || {}, duplicateStrategy);
+    const result = await executeImport(filePath, mapping || {}, duplicateStrategy);
     res.json(result);
   } catch (err) {
     console.error('[Import Execute] Error:', err);
@@ -91,9 +91,9 @@ router.post('/execute', (req, res) => {
 /**
  * GET /api/import/history
  */
-router.get('/history', (req, res) => {
+router.get('/history', async (req, res) => {
   try {
-    const history = db.prepare('SELECT * FROM import_history ORDER BY id DESC LIMIT 20').all();
+    const history = await db.all('SELECT * FROM import_history ORDER BY id DESC LIMIT 20');
     res.json({ success: true, history });
   } catch (err) {
     console.error('[Import History] Error:', err);
